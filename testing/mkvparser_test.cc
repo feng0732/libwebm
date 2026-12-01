@@ -18,7 +18,11 @@
 
 #include "gtest/gtest.h"
 
+#include "common/file_util.h"
 #include "common/hdr_util.h"
+#include "common/libwebm_util.h"
+#include "mkvmuxer/mkvmuxer.h"
+#include "mkvmuxer/mkvwriter.h"
 #include "mkvparser/mkvreader.h"
 #include "testing/test_util.h"
 
@@ -1039,6 +1043,98 @@ TEST_F(ParserTest, InvalidPrimaryChromaticityParseFail) {
   ASSERT_NO_FATAL_FAILURE(CreateSegmentNoHeaderChecks(
       "invalid/primarychromaticity_fieldtoolarge.webm"));
   EXPECT_EQ(mkvparser::E_FILE_FORMAT_INVALID, segment_->Load());
+}
+
+// Writes a file with two editions, the first containing a nested chapter
+// tree, and verifies the legacy parser reconstructs the same structure.
+TEST(ChapterTreeTest, ParsesNestedAtomsAndMultipleEditions) {
+  const std::string filename = libwebm::GetTempFileName();
+  ASSERT_GT(filename.length(), 0u);
+
+  {
+    libwebm::FilePtr file(std::fopen(filename.c_str(), "wb"),
+                          libwebm::FILEDeleter());
+    ASSERT_TRUE(file.get() != NULL);
+    mkvmuxer::MkvWriter writer(file.get());
+    mkvmuxer::Segment segment;
+    ASSERT_TRUE(segment.Init(&writer));
+    ASSERT_NE(0u, segment.AddVideoTrack(320, 240, 1));
+
+    // Edition 0: a parent chapter with two nested children.
+    mkvmuxer::Chapter* parent = segment.AddChapter();
+    ASSERT_TRUE(parent != NULL);
+    parent->set_time(segment, 0, 1000000000);
+    ASSERT_TRUE(parent->add_string("Parent", "eng", NULL));
+    parent->set_uid(100);
+
+    mkvmuxer::Chapter* child_a = parent->AddSubChapter();
+    ASSERT_TRUE(child_a != NULL);
+    child_a->set_time(segment, 0, 400000000);
+    ASSERT_TRUE(child_a->add_string("Child A", "eng", NULL));
+    child_a->set_uid(101);
+
+    mkvmuxer::Chapter* child_b = parent->AddSubChapter();
+    ASSERT_TRUE(child_b != NULL);
+    child_b->set_time(segment, 500000000, 1000000000);
+    ASSERT_TRUE(child_b->add_string("Child B", "fra", NULL));
+    child_b->set_uid(102);
+
+    // Edition 1: an independent flat chapter version.
+    mkvmuxer::Edition* const edition2 = segment.AddEdition();
+    ASSERT_TRUE(edition2 != NULL);
+    mkvmuxer::Chapter* other = edition2->AddChapter();
+    ASSERT_TRUE(other != NULL);
+    other->set_time(segment, 0, 1000000000);
+    ASSERT_TRUE(other->add_string("Other Version", "eng", NULL));
+    other->set_uid(200);
+
+    std::uint8_t data[10] = {0};
+    ASSERT_TRUE(segment.AddFrame(data, sizeof(data), 1, 0, true));
+    ASSERT_TRUE(segment.Finalize());
+  }
+
+  mkvparser::MkvReader reader;
+  ASSERT_EQ(0, reader.Open(filename.c_str()));
+  mkvparser::Segment* parsed = NULL;
+  ASSERT_EQ(0, mkvparser::Segment::CreateInstance(&reader, 0, parsed));
+  ASSERT_EQ(0, parsed->Load());
+
+  const mkvparser::Chapters* const chapters = parsed->GetChapters();
+  ASSERT_TRUE(chapters != NULL);
+  ASSERT_EQ(2, chapters->GetEditionCount());
+
+  const mkvparser::Chapters::Edition* const edition0 =
+      chapters->GetEdition(0);
+  ASSERT_TRUE(edition0 != NULL);
+  ASSERT_EQ(1, edition0->GetAtomCount());
+  const mkvparser::Chapters::Atom* const parsed_parent =
+      edition0->GetAtom(0);
+  ASSERT_TRUE(parsed_parent != NULL);
+  EXPECT_EQ(100ULL, parsed_parent->GetUID());
+  ASSERT_EQ(2, parsed_parent->GetChildCount());
+
+  const mkvparser::Chapters::Atom* const parsed_child_a =
+      parsed_parent->GetChild(0);
+  const mkvparser::Chapters::Atom* const parsed_child_b =
+      parsed_parent->GetChild(1);
+  ASSERT_TRUE(parsed_child_a != NULL);
+  ASSERT_TRUE(parsed_child_b != NULL);
+  EXPECT_EQ(101ULL, parsed_child_a->GetUID());
+  EXPECT_EQ(102ULL, parsed_child_b->GetUID());
+  EXPECT_EQ(0, parsed_child_a->GetChildCount());
+  EXPECT_EQ(0, parsed_child_b->GetChildCount());
+  ASSERT_EQ(1, parsed_child_b->GetDisplayCount());
+  EXPECT_STREQ("fra", parsed_child_b->GetDisplay(0)->GetLanguage());
+
+  const mkvparser::Chapters::Edition* const edition1 =
+      chapters->GetEdition(1);
+  ASSERT_TRUE(edition1 != NULL);
+  ASSERT_EQ(1, edition1->GetAtomCount());
+  EXPECT_EQ(200ULL, edition1->GetAtom(0)->GetUID());
+  EXPECT_EQ(0, edition1->GetAtom(0)->GetChildCount());
+
+  delete parsed;
+  std::remove(filename.c_str());
 }
 
 }  // namespace test

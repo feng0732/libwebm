@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <list>
 #include <map>
+#include <set>
 #include <vector>
 
 #include "common/webmids.h"
@@ -957,12 +958,58 @@ class Tracks {
 ///////////////////////////////////////////////////////////////
 // Chapter element
 //
+// A Chapter object represents one Matroska ChapterAtom element.
+// Chapters may be nested: a chapter can own an ordered list of child
+// Chapter objects (sub-chapters), which in turn may own children of
+// their own.  Chapters are grouped into Edition objects, and a single
+// Chapters element can contain several Editions (multiple chapter
+// versions of the same movie).
 class Chapter {
  public:
+  // Maximum permitted ChapterAtom nesting depth below an EditionEntry,
+  // as recommended by the Matroska specification.
+  static const int kMaxChapterDepth = 100;
+
+  // A multi-language rendering of the chapter title, corresponding to
+  // a Matroska ChapterDisplay element.
+  class Display {
+   friend class Chapter;
+   public:
+    // Establish representation invariant for new Display object.
+    void Init();
+
+    // Reclaim resources, in anticipation of destruction.
+    void Clear();
+
+    // Copies the title to the |title_| member.  Returns false on
+    // error.
+    bool set_title(const char* title);
+
+    // Copies the language to the |language_| member.  Returns false
+    // on error.
+    bool set_language(const char* language);
+
+    // Copies the country to the |country_| member.  Returns false on
+    // error.
+    bool set_country(const char* country);
+
+    const char* title() const { return title_; }
+    const char* language() const { return language_; }
+    const char* country() const { return country_; }
+
+    // If |writer| is non-NULL, serialize the Display sub-element of
+    // the Atom into the stream.  Returns the Display element size on
+    // success, 0 if error.
+    uint64_t WriteDisplay(IMkvWriter* writer) const;
+
+   private:
+    char* title_;
+    char* language_;
+    char* country_;
+  };
+
   // Set the identifier for this chapter.  (This corresponds to the
   // Cue Identifier line in WebVTT.)
-  // TODO(matthewjheaney): the actual serialization of this item in
-  // MKV is pending.
   bool set_id(const char* id);
 
   // Converts the nanosecond start and stop times of this chapter to
@@ -992,48 +1039,39 @@ class Chapter {
   // The function returns false if the string could not be allocated.
   bool add_string(const char* title, const char* language, const char* country);
 
+  // Creates and appends a nested child ChapterAtom (sub-chapter) to
+  // this chapter.  The child's UID is generated from the same RNG
+  // stream as every other chapter in the segment.  Returns the new
+  // chapter on success, NULL on error (allocation failure, or the
+  // nesting depth limit would be exceeded).  The returned chapter is
+  // owned by this chapter.
+  Chapter* AddSubChapter();
+
+  const char* id() const { return id_; }
+  uint64_t uid() const { return uid_; }
+  uint64_t start_timecode() const { return start_timecode_; }
+  uint64_t end_timecode() const { return end_timecode_; }
+
+  int GetDisplayCount() const { return displays_count_; }
+  const Display* GetDisplay(int index) const;
+
+  int GetChildCount() const { return children_count_; }
+  const Chapter* GetChild(int index) const;
+  Chapter* GetChild(int index);
+
  private:
   friend class Chapters;
-
-  // For storage of chapter titles that differ by language.
-  class Display {
-   public:
-    // Establish representation invariant for new Display object.
-    void Init();
-
-    // Reclaim resources, in anticipation of destruction.
-    void Clear();
-
-    // Copies the title to the |title_| member.  Returns false on
-    // error.
-    bool set_title(const char* title);
-
-    // Copies the language to the |language_| member.  Returns false
-    // on error.
-    bool set_language(const char* language);
-
-    // Copies the country to the |country_| member.  Returns false on
-    // error.
-    bool set_country(const char* country);
-
-    // If |writer| is non-NULL, serialize the Display sub-element of
-    // the Atom into the stream.  Returns the Display element size on
-    // success, 0 if error.
-    uint64_t WriteDisplay(IMkvWriter* writer) const;
-
-   private:
-    char* title_;
-    char* language_;
-    char* country_;
-  };
+  friend class Edition;
 
   Chapter();
   ~Chapter();
 
   // Establish the representation invariant for a newly-created
   // Chapter object.  The |seed| parameter is used to create the UID
-  // for this chapter atom.
-  void Init(unsigned int* seed);
+  // for this chapter atom and is remembered so nested child chapters
+  // draw UIDs from the same RNG stream.  |depth| is the depth of the
+  // chapter below its EditionEntry (0 for a top-level chapter).
+  void Init(unsigned int* seed, int depth);
 
   // Copies this Chapter object to a different one.  This is used when
   // expanding a plain array of Chapter objects (see Chapters).
@@ -1049,10 +1087,23 @@ class Chapter {
   // array cannot be expanded.
   bool ExpandDisplaysArray();
 
-  // If |writer| is non-NULL, serialize the Atom sub-element into the
-  // stream.  Returns the total size of the element on success, 0 if
-  // error.
+  // If there is no storage remaining on the |children_| array for a
+  // new child chapter, creates a new, longer array and moves the
+  // existing child chapters to the new array.  Returns false if the
+  // array cannot be expanded.
+  bool ExpandChildrenArray();
+
+  // If |writer| is non-NULL, serialize the Atom sub-element (and its
+  // nested child atoms) into the stream.  Returns the total size of
+  // the element on success, 0 if error.
   uint64_t WriteAtom(IMkvWriter* writer) const;
+
+  // Returns true when the chapter tree rooted at this chapter obeys
+  // the Matroska ChapterAtom conventions: unique UIDs (recorded in
+  // |uids|), ordered, non-empty time ranges, and each child chapter is
+  // fully contained within its parent's time range.  |depth| is the
+  // depth of this chapter below its EditionEntry.
+  bool Validate(int depth, std::set<uint64_t>* uids) const;
 
   // The string identifier for this chapter (corresponds to WebVTT cue
   // identifier).
@@ -1067,6 +1118,14 @@ class Chapter {
   // The binary identifier for this chapter.
   uint64_t uid_;
 
+  // Depth of this chapter below its EditionEntry (0 for a top-level
+  // chapter).
+  int depth_;
+
+  // Pointer to the segment RNG seed used to mint ChapterUID values, so
+  // nested child chapters draw UIDs from the same stream.
+  unsigned int* seed_;
+
   // The Atom element can contain multiple Display sub-elements, as
   // the same logical title can be rendered in different languages.
   Display* displays_;
@@ -1078,43 +1137,143 @@ class Chapter {
   // array.
   int displays_count_;
 
+  // Nested ChapterAtom sub-elements, in document order.
+  Chapter* children_;
+
+  // The physical length (total size) of the |children_| array.
+  int children_size_;
+
+  // The logical length (number of active elements) on the |children_|
+  // array.
+  int children_count_;
+
   LIBWEBM_DISALLOW_COPY_AND_ASSIGN(Chapter);
+};
+
+///////////////////////////////////////////////////////////////
+// Edition element
+//
+// An Edition object represents one Matroska EditionEntry element, i.e.
+// one version of the movie's chapter list.  Its top-level chapters may
+// themselves contain nested sub-chapters (see Chapter).
+class Edition {
+ public:
+  // Creates and appends a new empty top-level chapter to this edition.
+  // The new chapter's UID is generated from the same RNG stream as the
+  // rest of the segment.  Returns the new chapter on success, NULL on
+  // error.  The returned chapter is owned by this edition.
+  Chapter* AddChapter();
+
+  // Returns the number of top-level chapters in this edition.
+  int GetChapterCount() const { return chapters_count_; }
+
+  const Chapter* GetChapter(int index) const;
+  Chapter* GetChapter(int index);
+
+  // Returns true when the chapter tree of this edition obeys the
+  // Matroska ChapterAtom conventions: unique UIDs (recorded in
+  // |uids|), ordered, non-empty time ranges, and each child chapter is
+  // fully contained within its parent's time range.
+  bool Validate(std::set<uint64_t>* uids) const;
+
+  // If |writer| is non-NULL, serialize the EditionEntry element into
+  // the stream.  Returns the Edition element size on success, 0 if
+  // error.
+  uint64_t WriteEdition(IMkvWriter* writer) const;
+
+ private:
+  friend class Chapters;
+
+  Edition();
+  ~Edition();
+
+  // Establish the representation invariant for a newly-created
+  // Edition object.  The |seed| is the segment RNG seed used to mint
+  // ChapterUID values.
+  void Init(unsigned int* seed);
+
+  // Copies this Edition object to a different one.  This is used when
+  // expanding a plain array of Edition objects (see Chapters).
+  void ShallowCopy(Edition* dst) const;
+
+  // Reclaim resources used by this Edition object, pending its
+  // destruction.
+  void Clear();
+
+  // Expands the |chapters_| array if there is not enough space to
+  // contain another chapter object.  Returns true on success.
+  bool ExpandChaptersArray();
+
+  // Total length of the |chapters_| array.
+  int chapters_size_;
+
+  // Number of active chapters on the |chapters_| array.
+  int chapters_count_;
+
+  // Array for storage of top-level chapter objects.
+  Chapter* chapters_;
+
+  // Pointer to the segment RNG seed used to mint ChapterUID values.
+  unsigned int* seed_;
+
+  LIBWEBM_DISALLOW_COPY_AND_ASSIGN(Edition);
 };
 
 ///////////////////////////////////////////////////////////////
 // Chapters element
 //
+// Holds every EditionEntry (chapter version) of the segment.  When no
+// edition has been added explicitly, AddChapter() creates a single
+// default edition, preserving the original single-edition behavior.
 class Chapters {
  public:
   Chapters();
   ~Chapters();
 
+  // Adds an empty edition (chapter version) and returns it.  The
+  // |seed| is the segment RNG seed used to mint ChapterUID values.
+  // Returns NULL on allocation failure.  The returned edition is owned
+  // by this Chapters object.
+  Edition* AddEdition(unsigned int* seed);
+
+  // Adds an empty chapter to the default (first) edition.  This is
+  // equivalent to AddEdition followed by Edition::AddChapter on the
+  // first call, and to adding to the existing default edition on
+  // subsequent calls.  Returns non-NULL on success.
   Chapter* AddChapter(unsigned int* seed);
 
-  // Returns the number of chapters that have been added.
+  // Returns the number of editions (chapter versions) that have been
+  // added.
+  int GetEditionCount() const { return editions_count_; }
+
+  const Edition* GetEdition(int index) const;
+  Edition* GetEdition(int index);
+
+  // Returns the total number of top-level chapters across every
+  // edition.  When only the default edition is in use this equals the
+  // original flat chapter count.
   int Count() const;
 
-  // Output the Chapters element to the writer. Returns true on success.
+  // Output the Chapters element to the writer. Returns true on
+  // success.  Returns false (without writing a Chapters element) when
+  // the chapter relationships violate the Matroska conventions, so an
+  // invalid chapter tree can never be serialized as a valid-looking
+  // file.
   bool Write(IMkvWriter* writer) const;
 
  private:
-  // Expands the chapters_ array if there is not enough space to contain
-  // another chapter object.  Returns true on success.
-  bool ExpandChaptersArray();
+  // Expands the editions_ array if there is not enough space to
+  // contain another edition object.  Returns true on success.
+  bool ExpandEditionsArray();
 
-  // If |writer| is non-NULL, serialize the Edition sub-element of the
-  // Chapters element into the stream.  Returns the Edition element
-  // size on success, 0 if error.
-  uint64_t WriteEdition(IMkvWriter* writer) const;
+  // Total length of the editions_ array.
+  int editions_size_;
 
-  // Total length of the chapters_ array.
-  int chapters_size_;
+  // Number of active editions on the editions_ array.
+  int editions_count_;
 
-  // Number of active chapters on the chapters_ array.
-  int chapters_count_;
-
-  // Array for storage of chapter objects.
-  Chapter* chapters_;
+  // Array for storage of edition objects.
+  Edition* editions_;
 
   LIBWEBM_DISALLOW_COPY_AND_ASSIGN(Chapters);
 };
@@ -1562,8 +1721,21 @@ class Segment {
 
   // Adds an empty chapter to the chapters of this segment.  Returns
   // non-NULL on success.  After adding the chapter, the caller should
-  // populate its fields via the Chapter member functions.
+  // populate its fields via the Chapter member functions.  The chapter
+  // is added to the default (first) edition; use AddEdition() to
+  // create additional chapter versions, and Chapter::AddSubChapter()
+  // for nested sub-chapters.
   Chapter* AddChapter();
+
+  // Adds a new edition (chapter version) to the segment.  Returns
+  // non-NULL on success.  The returned edition is owned by the
+  // segment's Chapters object.
+  Edition* AddEdition();
+
+  // Returns the Chapters object holding the editions and chapter tree
+  // of this segment.
+  Chapters* GetChapters() { return &chapters_; }
+  const Chapters* GetChapters() const { return &chapters_; }
 
   // Adds an empty tag to the tags of this segment.  Returns
   // non-NULL on success.  After adding the tag, the caller should

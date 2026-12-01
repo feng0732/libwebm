@@ -26,9 +26,14 @@
 #include "mkvparser/mkvparser.h"
 #include "mkvparser/mkvreader.h"
 #include "testing/test_util.h"
+#include "webm_parser/include/webm/callback.h"
+#include "webm_parser/include/webm/dom_types.h"
+#include "webm_parser/include/webm/file_reader.h"
+#include "webm_parser/include/webm/webm_parser.h"
 
 using mkvmuxer::AudioTrack;
 using mkvmuxer::Chapter;
+using mkvmuxer::Edition;
 using mkvmuxer::Frame;
 using mkvmuxer::MkvWriter;
 using mkvmuxer::Segment;
@@ -355,6 +360,262 @@ TEST_F(MuxerTest, AddChapters) {
   CloseWriter();
 
   EXPECT_TRUE(CompareFiles(GetTestFilePath("chapters.webm"), filename_));
+}
+
+namespace {
+
+// Callback that records every EditionEntry the webm_parser encounters,
+// preserving the nested ChapterAtom tree verbatim.
+class EditionCollector : public webm::Callback {
+ public:
+  webm::Status OnEditionEntry(
+      const webm::ElementMetadata& /*metadata*/,
+      const webm::EditionEntry& edition_entry) override {
+    editions.push_back(edition_entry);
+    return webm::Status(webm::Status::kOkCompleted);
+  }
+
+  std::vector<webm::EditionEntry> editions;
+};
+
+// Recursively checks that every ChapterAtom in |atoms| exposes the same
+// tree through both parser APIs (legacy mkvparser and webm_parser) and
+// that time ranges and displays agree.
+void VerifyAtomTree(const mkvparser::Chapters::Atom* legacy_atom,
+                    const webm::ChapterAtom& dom_atom) {
+  ASSERT_TRUE(legacy_atom != NULL);
+  EXPECT_EQ(legacy_atom->GetUID(), dom_atom.uid.value());
+  EXPECT_TRUE(dom_atom.uid.is_present());
+  EXPECT_TRUE(dom_atom.time_start.is_present());
+  EXPECT_EQ(legacy_atom->GetStartTimecode(),
+            static_cast<long long>(dom_atom.time_start.value()));
+
+  if (dom_atom.time_end.is_present()) {
+    EXPECT_EQ(legacy_atom->GetStopTimecode(),
+              static_cast<long long>(dom_atom.time_end.value()));
+  }
+
+  ASSERT_EQ(legacy_atom->GetDisplayCount(),
+            static_cast<int>(dom_atom.displays.size()));
+  for (int i = 0; i < legacy_atom->GetDisplayCount(); ++i) {
+    const mkvparser::Chapters::Display* const display =
+        legacy_atom->GetDisplay(i);
+    ASSERT_TRUE(display != NULL);
+    ASSERT_LT(static_cast<std::size_t>(i), dom_atom.displays.size());
+    const webm::ChapterDisplay& dom_display =
+        dom_atom.displays[i].value();
+    ASSERT_TRUE(dom_display.string.is_present());
+    EXPECT_STREQ(display->GetString(), dom_display.string.value().c_str());
+  }
+
+  ASSERT_EQ(legacy_atom->GetChildCount(),
+            static_cast<int>(dom_atom.atoms.size()));
+  for (int i = 0; i < legacy_atom->GetChildCount(); ++i) {
+    VerifyAtomTree(legacy_atom->GetChild(i), dom_atom.atoms[i].value());
+  }
+}
+
+}  // namespace
+
+TEST_F(MuxerTest, NestedChaptersRoundTripBothParsers) {
+  EXPECT_TRUE(SegmentInit(false, false, false));
+  AddVideoTrack();
+
+  // Build a two-level chapter tree in the default edition.
+  Chapter* const parent = segment_.AddChapter();
+  ASSERT_TRUE(parent != NULL);
+  parent->set_time(segment_, 0, 1000000000);  // 0 s .. 1 s
+  ASSERT_TRUE(parent->add_string("Parent", "eng", NULL));
+  parent->set_uid(10);
+
+  Chapter* const child1 = parent->AddSubChapter();
+  ASSERT_TRUE(child1 != NULL);
+  child1->set_time(segment_, 0, 400000000);  // 0 s .. 0.4 s
+  ASSERT_TRUE(child1->add_string("Child 1", "eng", NULL));
+  child1->set_uid(11);
+
+  Chapter* const child2 = parent->AddSubChapter();
+  ASSERT_TRUE(child2 != NULL);
+  child2->set_time(segment_, 500000000, 1000000000);  // 0.5 s .. 1 s
+  ASSERT_TRUE(child2->add_string("Child 2", "fra", NULL));
+  child2->set_uid(12);
+
+  // A grandchild to exercise deeper nesting.
+  Chapter* const grandchild =
+      child2->AddSubChapter();
+  ASSERT_TRUE(grandchild != NULL);
+  grandchild->set_time(segment_, 600000000, 900000000);
+  ASSERT_TRUE(grandchild->add_string("Grandchild", "eng", NULL));
+  grandchild->set_uid(13);
+
+  AddDummyFrameAndFinalize(kVideoTrackNumber);
+  CloseWriter();
+
+  // The legacy parser must expose the nested tree.
+  MkvParser legacy;
+  ASSERT_TRUE(ParseMkvFileReleaseParser(filename_, &legacy));
+  const mkvparser::Chapters* const legacy_chapters =
+      legacy.segment->GetChapters();
+  ASSERT_TRUE(legacy_chapters != NULL);
+  ASSERT_EQ(1, legacy_chapters->GetEditionCount());
+  const mkvparser::Chapters::Edition* const legacy_edition =
+      legacy_chapters->GetEdition(0);
+  ASSERT_TRUE(legacy_edition != NULL);
+  ASSERT_EQ(1, legacy_edition->GetAtomCount());
+  const mkvparser::Chapters::Atom* const legacy_parent =
+      legacy_edition->GetAtom(0);
+  ASSERT_TRUE(legacy_parent != NULL);
+  EXPECT_EQ(2, legacy_parent->GetChildCount());
+  const mkvparser::Chapters::Atom* const legacy_child2 =
+      legacy_parent->GetChild(1);
+  ASSERT_TRUE(legacy_child2 != NULL);
+  ASSERT_EQ(1, legacy_child2->GetChildCount());
+  EXPECT_EQ(13ULL, legacy_child2->GetChild(0)->GetUID());
+
+  // The webm_parser must see the identical tree and edition membership.
+  FILE* const dom_file = std::fopen(filename_.c_str(), "rb");
+  ASSERT_TRUE(dom_file != NULL);
+  webm::FileReader reader(dom_file);
+  webm::WebmParser dom_parser;
+  EditionCollector collector;
+  webm::Status status(webm::Status::kOkPartial);
+  while (status.code == webm::Status::kOkPartial) {
+    status = dom_parser.Feed(&collector, &reader);
+  }
+  ASSERT_EQ(static_cast<std::int32_t>(webm::Status::kOkCompleted), status.code);
+  ASSERT_EQ(1u, collector.editions.size());
+  const webm::EditionEntry& dom_edition = collector.editions[0];
+  ASSERT_EQ(1u, dom_edition.atoms.size());
+  VerifyAtomTree(legacy_parent, dom_edition.atoms[0].value());
+}
+
+TEST_F(MuxerTest, MultipleEditions) {
+  EXPECT_TRUE(SegmentInit(false, false, false));
+  AddVideoTrack();
+
+  // Default edition (created implicitly by the first AddChapter).
+  Chapter* const chapter_v1 = segment_.AddChapter();
+  ASSERT_TRUE(chapter_v1 != NULL);
+  chapter_v1->set_time(segment_, 0, 1000000000);
+  ASSERT_TRUE(chapter_v1->add_string("Version 1", "eng", NULL));
+  chapter_v1->set_uid(20);
+
+  // A second, explicit edition with its own chapter version.
+  Edition* const edition2 = segment_.AddEdition();
+  ASSERT_TRUE(edition2 != NULL);
+  Chapter* const chapter_v2 = edition2->AddChapter();
+  ASSERT_TRUE(chapter_v2 != NULL);
+  chapter_v2->set_time(segment_, 0, 500000000);
+  ASSERT_TRUE(chapter_v2->add_string("Version 2 A", "eng", NULL));
+  chapter_v2->set_uid(21);
+  Chapter* const chapter_v2b =
+      edition2->AddChapter();
+  ASSERT_TRUE(chapter_v2b != NULL);
+  chapter_v2b->set_time(segment_, 500000000, 1000000000);
+  ASSERT_TRUE(chapter_v2b->add_string("Version 2 B", "eng", NULL));
+  chapter_v2b->set_uid(22);
+
+  EXPECT_EQ(2, segment_.GetChapters()->GetEditionCount());
+  EXPECT_EQ(3, segment_.GetChapters()->Count());
+
+  AddDummyFrameAndFinalize(kVideoTrackNumber);
+  CloseWriter();
+
+  // Both parsers must report two editions with their own chapter sets.
+  MkvParser legacy;
+  ASSERT_TRUE(ParseMkvFileReleaseParser(filename_, &legacy));
+  const mkvparser::Chapters* const legacy_chapters =
+      legacy.segment->GetChapters();
+  ASSERT_TRUE(legacy_chapters != NULL);
+  ASSERT_EQ(2, legacy_chapters->GetEditionCount());
+  EXPECT_EQ(1, legacy_chapters->GetEdition(0)->GetAtomCount());
+  EXPECT_EQ(2, legacy_chapters->GetEdition(1)->GetAtomCount());
+  EXPECT_EQ(20ULL, legacy_chapters->GetEdition(0)->GetAtom(0)->GetUID());
+  EXPECT_EQ(21ULL, legacy_chapters->GetEdition(1)->GetAtom(0)->GetUID());
+
+  FILE* const dom_file2 = std::fopen(filename_.c_str(), "rb");
+  ASSERT_TRUE(dom_file2 != NULL);
+  webm::FileReader dom_file_reader(dom_file2);
+  webm::WebmParser dom_parser;
+  EditionCollector collector;
+  webm::Status status(webm::Status::kOkPartial);
+  while (status.code == webm::Status::kOkPartial) {
+    status = dom_parser.Feed(&collector, &dom_file_reader);
+  }
+  ASSERT_EQ(static_cast<std::int32_t>(webm::Status::kOkCompleted), status.code);
+  ASSERT_EQ(2u, collector.editions.size());
+  EXPECT_EQ(1u, collector.editions[0].atoms.size());
+  EXPECT_EQ(2u, collector.editions[1].atoms.size());
+  EXPECT_EQ(21ULL, collector.editions[1].atoms[0].value().uid.value());
+}
+
+TEST_F(MuxerTest, InvalidChapterRelationshipsAreNotWritten) {
+  EXPECT_TRUE(SegmentInit(false, false, false));
+  AddVideoTrack();
+
+  // Duplicate UIDs across editions violate the Matroska uniqueness rule.
+  Chapter* const a = segment_.AddChapter();
+  ASSERT_TRUE(a != NULL);
+  a->set_time(segment_, 0, 1000000000);
+  a->set_uid(30);
+  Edition* const edition2 = segment_.AddEdition();
+  ASSERT_TRUE(edition2 != NULL);
+  Chapter* const b = edition2->AddChapter();
+  ASSERT_TRUE(b != NULL);
+  b->set_time(segment_, 0, 1000000000);
+  b->set_uid(30);  // same UID as |a|
+
+  EXPECT_FALSE(segment_.Finalize());
+}
+
+TEST_F(MuxerTest, InvalidNestedChapterTimeRangeIsNotWritten) {
+  EXPECT_TRUE(SegmentInit(false, false, false));
+  AddVideoTrack();
+
+  Chapter* const parent = segment_.AddChapter();
+  ASSERT_TRUE(parent != NULL);
+  parent->set_time(segment_, 100000000, 900000000);  // 0.1 s .. 0.9 s
+  parent->set_uid(40);
+
+  // The child extends beyond the parent's range: illegal containment.
+  Chapter* const child = parent->AddSubChapter();
+  ASSERT_TRUE(child != NULL);
+  child->set_time(segment_, 0, 1000000000);  // 0 s .. 1 s
+  child->set_uid(41);
+
+  EXPECT_FALSE(segment_.Finalize());
+}
+
+TEST_F(MuxerTest, OverlappingSiblingChaptersAreNotWritten) {
+  EXPECT_TRUE(SegmentInit(false, false, false));
+  AddVideoTrack();
+
+  Chapter* const first = segment_.AddChapter();
+  ASSERT_TRUE(first != NULL);
+  first->set_time(segment_, 0, 600000000);  // 0 s .. 0.6 s
+  first->set_uid(50);
+
+  Chapter* const second = segment_.AddChapter();
+  ASSERT_TRUE(second != NULL);
+  second->set_time(segment_, 500000000, 1000000000);  // overlaps |first|
+  second->set_uid(51);
+
+  EXPECT_FALSE(segment_.Finalize());
+}
+
+TEST_F(MuxerTest, ChapterDepthLimit) {
+  EXPECT_TRUE(SegmentInit(false, false, false));
+
+  Chapter* chapter = segment_.AddChapter();
+  ASSERT_TRUE(chapter != NULL);
+  Chapter* deepest = chapter;
+  for (int depth = 0; depth < Chapter::kMaxChapterDepth; ++depth) {
+    deepest = deepest->AddSubChapter();
+    ASSERT_TRUE(deepest != NULL) << "depth " << depth;
+  }
+  // One more level must be rejected instead of overflowing the
+  // Matroska nesting limit.
+  EXPECT_TRUE(deepest->AddSubChapter() == NULL);
 }
 
 TEST_F(MuxerTest, SimpleBlock) {

@@ -3466,6 +3466,18 @@ const Chapters::Display* Chapters::Atom::GetDisplay(int index) const {
   return m_displays + index;
 }
 
+int Chapters::Atom::GetChildCount() const { return m_atoms_count; }
+
+const Chapters::Atom* Chapters::Atom::GetChild(int index) const {
+  if (index < 0)
+    return NULL;
+
+  if (index >= m_atoms_count)
+    return NULL;
+
+  return m_atoms + index;
+}
+
 void Chapters::Atom::Init() {
   m_string_uid = NULL;
   m_uid = 0;
@@ -3475,6 +3487,10 @@ void Chapters::Atom::Init() {
   m_displays = NULL;
   m_displays_size = 0;
   m_displays_count = 0;
+
+  m_atoms = NULL;
+  m_atoms_size = 0;
+  m_atoms_count = 0;
 }
 
 void Chapters::Atom::ShallowCopy(Atom& rhs) const {
@@ -3486,6 +3502,10 @@ void Chapters::Atom::ShallowCopy(Atom& rhs) const {
   rhs.m_displays = m_displays;
   rhs.m_displays_size = m_displays_size;
   rhs.m_displays_count = m_displays_count;
+
+  rhs.m_atoms = m_atoms;
+  rhs.m_atoms_size = m_atoms_size;
+  rhs.m_atoms_count = m_atoms_count;
 }
 
 void Chapters::Atom::Clear() {
@@ -3501,9 +3521,32 @@ void Chapters::Atom::Clear() {
   m_displays = NULL;
 
   m_displays_size = 0;
+
+  while (m_atoms_count > 0) {
+    Atom& a = m_atoms[--m_atoms_count];
+    a.Clear();
+  }
+
+  delete[] m_atoms;
+  m_atoms = NULL;
+
+  m_atoms_size = 0;
 }
 
 long Chapters::Atom::Parse(IMkvReader* pReader, long long pos, long long size) {
+  // Top-level ChapterAtom elements (direct children of an
+  // EditionEntry) start at depth 0.
+  return Parse(pReader, pos, size, 0);
+}
+
+long Chapters::Atom::Parse(IMkvReader* pReader, long long pos, long long size,
+                           int depth) {
+  // Mirror the muxer: atoms at depths 0..kMaxChapterDepth are legal, so
+  // a nested atom one level past the limit (depth kMaxChapterDepth + 1)
+  // is rejected as a malformed relationship.
+  if (depth < 0 || depth > kMaxChapterDepth)
+    return E_FILE_FORMAT_INVALID;
+
   const long long stop = pos + size;
 
   while (pos < stop) {
@@ -3528,11 +3571,12 @@ long Chapters::Atom::Parse(IMkvReader* pReader, long long pos, long long size) {
       if (status < 0)  // error
         return status;
     } else if (id == libwebm::kMkvChapterUID) {
-      long long val;
-      status = UnserializeInt(pReader, pos, size, val);
+      // ChapterUID is an unsigned EBML integer; reading it with the
+      // signed helper would sign-extend single-byte values >= 128.
+      const long long val = UnserializeUInt(pReader, pos, size);
 
-      if (status < 0)  // error
-        return status;
+      if (val < 0)  // error
+        return static_cast<long>(val);
 
       m_uid = static_cast<unsigned long long>(val);
     } else if (id == libwebm::kMkvChapterTimeStart) {
@@ -3549,6 +3593,11 @@ long Chapters::Atom::Parse(IMkvReader* pReader, long long pos, long long size) {
         return static_cast<long>(val);
 
       m_stop_timecode = val;
+    } else if (id == libwebm::kMkvChapterAtom) {
+      status = ParseChildAtom(pReader, pos, size, depth + 1);
+
+      if (status < 0)  // error
+        return status;
     }
 
     pos += size;
@@ -3619,6 +3668,39 @@ bool Chapters::Atom::ExpandDisplaysArray() {
   m_displays = displays;
 
   m_displays_size = size;
+  return true;
+}
+
+long Chapters::Atom::ParseChildAtom(IMkvReader* pReader, long long pos,
+                                    long long size, int depth) {
+  if (!ExpandAtomsArray())
+    return -1;
+
+  Atom& a = m_atoms[m_atoms_count++];
+  a.Init();
+
+  return a.Parse(pReader, pos, size, depth);
+}
+
+bool Chapters::Atom::ExpandAtomsArray() {
+  if (m_atoms_size > m_atoms_count)
+    return true;  // nothing else to do
+
+  const int size = (m_atoms_size == 0) ? 1 : 2 * m_atoms_size;
+
+  Atom* const atoms = new (std::nothrow) Atom[size];
+
+  if (atoms == NULL)
+    return false;
+
+  for (int idx = 0; idx < m_atoms_count; ++idx) {
+    m_atoms[idx].ShallowCopy(atoms[idx]);
+  }
+
+  delete[] m_atoms;
+  m_atoms = atoms;
+
+  m_atoms_size = size;
   return true;
 }
 

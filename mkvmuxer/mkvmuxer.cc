@@ -2032,14 +2032,19 @@ Chapter::Chapter() {
 
 Chapter::~Chapter() {}
 
-void Chapter::Init(unsigned int* seed) {
+void Chapter::Init(unsigned int* seed, int depth) {
   id_ = NULL;
   start_timecode_ = 0;
   end_timecode_ = 0;
   displays_ = NULL;
   displays_size_ = 0;
   displays_count_ = 0;
+  children_ = NULL;
+  children_size_ = 0;
+  children_count_ = 0;
   uid_ = MakeUID(seed);
+  depth_ = depth;
+  seed_ = seed;
 }
 
 void Chapter::ShallowCopy(Chapter* dst) const {
@@ -2047,9 +2052,14 @@ void Chapter::ShallowCopy(Chapter* dst) const {
   dst->start_timecode_ = start_timecode_;
   dst->end_timecode_ = end_timecode_;
   dst->uid_ = uid_;
+  dst->depth_ = depth_;
+  dst->seed_ = seed_;
   dst->displays_ = displays_;
   dst->displays_size_ = displays_size_;
   dst->displays_count_ = displays_count_;
+  dst->children_ = children_;
+  dst->children_size_ = children_size_;
+  dst->children_count_ = children_count_;
 }
 
 void Chapter::Clear() {
@@ -2064,6 +2074,16 @@ void Chapter::Clear() {
   displays_ = NULL;
 
   displays_size_ = 0;
+
+  while (children_count_ > 0) {
+    Chapter& child = children_[--children_count_];
+    child.Clear();
+  }
+
+  delete[] children_;
+  children_ = NULL;
+
+  children_size_ = 0;
 }
 
 bool Chapter::ExpandDisplaysArray() {
@@ -2088,6 +2108,102 @@ bool Chapter::ExpandDisplaysArray() {
   return true;
 }
 
+bool Chapter::ExpandChildrenArray() {
+  if (children_size_ > children_count_)
+    return true;  // nothing to do yet
+
+  const int size = (children_size_ == 0) ? 1 : 2 * children_size_;
+
+  Chapter* const children = new (std::nothrow) Chapter[size];  // NOLINT
+  if (children == NULL)
+    return false;
+
+  for (int idx = 0; idx < children_count_; ++idx) {
+    children_[idx].ShallowCopy(children + idx);
+  }
+
+  delete[] children_;
+
+  children_ = children;
+  children_size_ = size;
+
+  return true;
+}
+
+Chapter* Chapter::AddSubChapter() {
+  if (depth_ >= kMaxChapterDepth)
+    return NULL;
+
+  if (!ExpandChildrenArray())
+    return NULL;
+
+  Chapter& child = children_[children_count_++];
+  child.Init(seed_, depth_ + 1);
+
+  return &child;
+}
+
+const Chapter::Display* Chapter::GetDisplay(int index) const {
+  if (index < 0 || index >= displays_count_)
+    return NULL;
+
+  return displays_ + index;
+}
+
+const Chapter* Chapter::GetChild(int index) const {
+  if (index < 0 || index >= children_count_)
+    return NULL;
+
+  return children_ + index;
+}
+
+Chapter* Chapter::GetChild(int index) {
+  if (index < 0 || index >= children_count_)
+    return NULL;
+
+  return children_ + index;
+}
+
+bool Chapter::Validate(int depth, std::set<uint64_t>* uids) const {
+  if (depth > kMaxChapterDepth)
+    return false;
+
+  // ChapterUID must be unique within the whole Chapters element.  The
+  // UID is always assigned (by MakeUID or set_uid) at construction, so
+  // the set membership test is the canonical Matroska identity check;
+  // a duplicate UID is an invalid relationship.
+  if (uids == NULL || !uids->insert(uid_).second)
+    return false;
+
+  // The time range must be non-empty and ordered.
+  if (end_timecode_ < start_timecode_)
+    return false;
+
+  uint64_t previous_end = 0;
+  bool have_previous = false;
+
+  for (int idx = 0; idx < children_count_; ++idx) {
+    const Chapter& child = children_[idx];
+
+    // A sub-chapter must be fully contained in its parent's range.
+    if (child.start_timecode_ < start_timecode_ ||
+        child.end_timecode_ > end_timecode_)
+      return false;
+
+    // Sibling chapters must be time-ordered and must not overlap.
+    if (have_previous && child.start_timecode_ < previous_end)
+      return false;
+
+    previous_end = child.end_timecode_;
+    have_previous = true;
+
+    if (!child.Validate(depth + 1, uids))
+      return false;
+  }
+
+  return true;
+}
+
 uint64_t Chapter::WriteAtom(IMkvWriter* writer) const {
   uint64_t payload_size =
       EbmlElementSize(libwebm::kMkvChapterStringUID, id_) +
@@ -2102,6 +2218,11 @@ uint64_t Chapter::WriteAtom(IMkvWriter* writer) const {
     payload_size += d.WriteDisplay(NULL);
   }
 
+  // Nested ChapterAtom sub-elements.
+  for (int idx = 0; idx < children_count_; ++idx) {
+    payload_size += children_[idx].WriteAtom(NULL);
+  }
+
   const uint64_t atom_size =
       EbmlMasterElementSize(libwebm::kMkvChapterAtom, payload_size) +
       payload_size;
@@ -2114,7 +2235,8 @@ uint64_t Chapter::WriteAtom(IMkvWriter* writer) const {
   if (!WriteEbmlMasterElement(writer, libwebm::kMkvChapterAtom, payload_size))
     return 0;
 
-  if (!WriteEbmlElement(writer, libwebm::kMkvChapterStringUID, id_))
+  if (id_ != NULL &&
+      !WriteEbmlElement(writer, libwebm::kMkvChapterStringUID, id_))
     return 0;
 
   if (!WriteEbmlElement(writer, libwebm::kMkvChapterUID,
@@ -2133,6 +2255,11 @@ uint64_t Chapter::WriteAtom(IMkvWriter* writer) const {
     const Display& d = displays_[idx];
 
     if (!d.WriteDisplay(writer))
+      return 0;
+  }
+
+  for (int idx = 0; idx < children_count_; ++idx) {
+    if (children_[idx].WriteAtom(writer) == 0)
       return 0;
   }
 
@@ -2213,11 +2340,27 @@ uint64_t Chapter::Display::WriteDisplay(IMkvWriter* writer) const {
 
 ///////////////////////////////////////////////////////////////
 //
-// Chapters Class
+// Edition Class
 
-Chapters::Chapters() : chapters_size_(0), chapters_count_(0), chapters_(NULL) {}
+Edition::Edition() {}
 
-Chapters::~Chapters() {
+Edition::~Edition() {}
+
+void Edition::Init(unsigned int* seed) {
+  chapters_ = NULL;
+  chapters_size_ = 0;
+  chapters_count_ = 0;
+  seed_ = seed;
+}
+
+void Edition::ShallowCopy(Edition* dst) const {
+  dst->chapters_ = chapters_;
+  dst->chapters_size_ = chapters_size_;
+  dst->chapters_count_ = chapters_count_;
+  dst->seed_ = seed_;
+}
+
+void Edition::Clear() {
   while (chapters_count_ > 0) {
     Chapter& chapter = chapters_[--chapters_count_];
     chapter.Clear();
@@ -2225,43 +2368,11 @@ Chapters::~Chapters() {
 
   delete[] chapters_;
   chapters_ = NULL;
+
+  chapters_size_ = 0;
 }
 
-int Chapters::Count() const { return chapters_count_; }
-
-Chapter* Chapters::AddChapter(unsigned int* seed) {
-  if (!ExpandChaptersArray())
-    return NULL;
-
-  Chapter& chapter = chapters_[chapters_count_++];
-  chapter.Init(seed);
-
-  return &chapter;
-}
-
-bool Chapters::Write(IMkvWriter* writer) const {
-  if (writer == NULL)
-    return false;
-
-  const uint64_t payload_size = WriteEdition(NULL);  // return size only
-
-  if (!WriteEbmlMasterElement(writer, libwebm::kMkvChapters, payload_size))
-    return false;
-
-  const int64_t start = writer->Position();
-
-  if (WriteEdition(writer) == 0)  // error
-    return false;
-
-  const int64_t stop = writer->Position();
-
-  if (stop >= start && uint64_t(stop - start) != payload_size)
-    return false;
-
-  return true;
-}
-
-bool Chapters::ExpandChaptersArray() {
+bool Edition::ExpandChaptersArray() {
   if (chapters_size_ > chapters_count_)
     return true;  // nothing to do yet
 
@@ -2272,9 +2383,7 @@ bool Chapters::ExpandChaptersArray() {
     return false;
 
   for (int idx = 0; idx < chapters_count_; ++idx) {
-    const Chapter& src = chapters_[idx];
-    Chapter* const dst = chapters + idx;
-    src.ShallowCopy(dst);
+    chapters_[idx].ShallowCopy(chapters + idx);
   }
 
   delete[] chapters_;
@@ -2285,12 +2394,57 @@ bool Chapters::ExpandChaptersArray() {
   return true;
 }
 
-uint64_t Chapters::WriteEdition(IMkvWriter* writer) const {
-  uint64_t payload_size = 0;
+Chapter* Edition::AddChapter() {
+  if (!ExpandChaptersArray())
+    return NULL;
+
+  Chapter& chapter = chapters_[chapters_count_++];
+  chapter.Init(seed_, 0);
+
+  return &chapter;
+}
+
+const Chapter* Edition::GetChapter(int index) const {
+  if (index < 0 || index >= chapters_count_)
+    return NULL;
+
+  return chapters_ + index;
+}
+
+Chapter* Edition::GetChapter(int index) {
+  if (index < 0 || index >= chapters_count_)
+    return NULL;
+
+  return chapters_ + index;
+}
+
+bool Edition::Validate(std::set<uint64_t>* uids) const {
+  uint64_t previous_end = 0;
+  bool have_previous = false;
 
   for (int idx = 0; idx < chapters_count_; ++idx) {
     const Chapter& chapter = chapters_[idx];
-    payload_size += chapter.WriteAtom(NULL);
+
+    // Top-level sibling chapters must be time-ordered and must not
+    // overlap.
+    if (have_previous && chapter.start_timecode() < previous_end)
+      return false;
+
+    previous_end = chapter.end_timecode();
+    have_previous = true;
+
+    if (!chapter.Validate(0, uids))
+      return false;
+  }
+
+  return true;
+}
+
+uint64_t Edition::WriteEdition(IMkvWriter* writer) const {
+  uint64_t payload_size = 0;
+
+  for (int idx = 0; idx < chapters_count_; ++idx) {
+    payload_size += chapters_[idx].WriteAtom(NULL);
   }
 
   const uint64_t edition_size =
@@ -2306,9 +2460,7 @@ uint64_t Chapters::WriteEdition(IMkvWriter* writer) const {
     return 0;  // error
 
   for (int idx = 0; idx < chapters_count_; ++idx) {
-    const Chapter& chapter = chapters_[idx];
-
-    const uint64_t chapter_size = chapter.WriteAtom(writer);
+    const uint64_t chapter_size = chapters_[idx].WriteAtom(writer);
     if (chapter_size == 0)  // error
       return 0;
   }
@@ -2319,6 +2471,132 @@ uint64_t Chapters::WriteEdition(IMkvWriter* writer) const {
     return 0;
 
   return edition_size;
+}
+
+///////////////////////////////////////////////////////////////
+//
+// Chapters Class
+
+Chapters::Chapters()
+    : editions_size_(0), editions_count_(0), editions_(NULL) {}
+
+Chapters::~Chapters() {
+  while (editions_count_ > 0) {
+    Edition& edition = editions_[--editions_count_];
+    edition.Clear();
+  }
+
+  delete[] editions_;
+  editions_ = NULL;
+}
+
+bool Chapters::ExpandEditionsArray() {
+  if (editions_size_ > editions_count_)
+    return true;  // nothing to do yet
+
+  const int size = (editions_size_ == 0) ? 1 : 2 * editions_size_;
+
+  Edition* const editions = new (std::nothrow) Edition[size];  // NOLINT
+  if (editions == NULL)
+    return false;
+
+  for (int idx = 0; idx < editions_count_; ++idx) {
+    editions_[idx].ShallowCopy(editions + idx);
+  }
+
+  delete[] editions_;
+
+  editions_ = editions;
+  editions_size_ = size;
+
+  return true;
+}
+
+Edition* Chapters::AddEdition(unsigned int* seed) {
+  if (!ExpandEditionsArray())
+    return NULL;
+
+  Edition& edition = editions_[editions_count_++];
+  edition.Init(seed);
+
+  return &edition;
+}
+
+Chapter* Chapters::AddChapter(unsigned int* seed) {
+  // Create the default edition on first use, so the original
+  // single-edition behavior of Segment::AddChapter() is preserved.
+  if (editions_count_ == 0) {
+    Edition* const edition = AddEdition(seed);
+    if (edition == NULL)
+      return NULL;
+  }
+
+  return editions_[0].AddChapter();
+}
+
+const Edition* Chapters::GetEdition(int index) const {
+  if (index < 0 || index >= editions_count_)
+    return NULL;
+
+  return editions_ + index;
+}
+
+Edition* Chapters::GetEdition(int index) {
+  if (index < 0 || index >= editions_count_)
+    return NULL;
+
+  return editions_ + index;
+}
+
+int Chapters::Count() const {
+  int count = 0;
+
+  for (int idx = 0; idx < editions_count_; ++idx) {
+    count += editions_[idx].GetChapterCount();
+  }
+
+  return count;
+}
+
+bool Chapters::Write(IMkvWriter* writer) const {
+  if (writer == NULL)
+    return false;
+
+  if (editions_count_ == 0)
+    return false;
+
+  // Validate every edition against the Matroska chapter conventions
+  // before emitting anything.  UIDs must be unique across the whole
+  // Chapters element, so an invalid relationship can never be written
+  // as a valid-looking file.
+  std::set<uint64_t> uids;
+  uint64_t payload_size = 0;
+
+  for (int idx = 0; idx < editions_count_; ++idx) {
+    const Edition& edition = editions_[idx];
+
+    if (!edition.Validate(&uids))
+      return false;
+
+    payload_size += edition.WriteEdition(NULL);  // return size only
+  }
+
+  if (!WriteEbmlMasterElement(writer, libwebm::kMkvChapters, payload_size))
+    return false;
+
+  const int64_t start = writer->Position();
+
+  for (int idx = 0; idx < editions_count_; ++idx) {
+    if (editions_[idx].WriteEdition(writer) == 0)  // error
+      return false;
+  }
+
+  const int64_t stop = writer->Position();
+
+  if (stop >= start && uint64_t(stop - start) != payload_size)
+    return false;
+
+  return true;
 }
 
 // Tag Class
@@ -3481,6 +3759,8 @@ Track* Segment::AddTrack(int32_t number) {
 }
 
 Chapter* Segment::AddChapter() { return chapters_.AddChapter(&seed_); }
+
+Edition* Segment::AddEdition() { return chapters_.AddEdition(&seed_); }
 
 Tag* Segment::AddTag() { return tags_.AddTag(); }
 

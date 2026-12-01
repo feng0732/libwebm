@@ -667,6 +667,10 @@ class Chapters {
     Atom& operator=(const Atom&);
 
    public:
+    // Maximum permitted ChapterAtom nesting depth below an
+    // EditionEntry, as recommended by the Matroska specification.
+    static const int kMaxChapterDepth = 100;
+
     unsigned long long GetUID() const;
     const char* GetStringUID() const;
 
@@ -679,15 +683,28 @@ class Chapters {
     int GetDisplayCount() const;
     const Display* GetDisplay(int index) const;
 
+    // Returns the number of nested ChapterAtom sub-chapters of this
+    // chapter.  Returns 0 for a flat (single-level) chapter.
+    int GetChildCount() const;
+
+    // Returns the nested sub-chapter at |index|, or NULL when |index|
+    // is out of range.
+    const Atom* GetChild(int index) const;
+
    private:
     void Init();
     void ShallowCopy(Atom&) const;
     void Clear();
     long Parse(IMkvReader*, long long pos, long long size);
+    long Parse(IMkvReader*, long long pos, long long size, int depth);
     static long long GetTime(const Chapters*, long long timecode);
 
     long ParseDisplay(IMkvReader*, long long pos, long long size);
     bool ExpandDisplaysArray();
+
+    long ParseChildAtom(IMkvReader*, long long pos, long long size,
+                        int depth);
+    bool ExpandAtomsArray();
 
     char* m_string_uid;
     unsigned long long m_uid;
@@ -697,6 +714,11 @@ class Chapters {
     Display* m_displays;
     int m_displays_size;
     int m_displays_count;
+
+    // Nested ChapterAtom sub-elements, in document order.
+    Atom* m_atoms;
+    int m_atoms_size;
+    int m_atoms_count;
   };
 
   class Edition {
