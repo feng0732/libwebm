@@ -18,7 +18,9 @@
 
 #include "gtest/gtest.h"
 
+#include "common/file_util.h"
 #include "common/hdr_util.h"
+#include "common/webmids.h"
 #include "mkvparser/mkvreader.h"
 #include "testing/test_util.h"
 
@@ -1039,6 +1041,759 @@ TEST_F(ParserTest, InvalidPrimaryChromaticityParseFail) {
   ASSERT_NO_FATAL_FAILURE(CreateSegmentNoHeaderChecks(
       "invalid/primarychromaticity_fieldtoolarge.webm"));
   EXPECT_EQ(mkvparser::E_FILE_FORMAT_INVALID, segment_->Load());
+}
+
+// ---------------------------------------------------------------------------
+// WebM encryption frame partitioning (Block::ParsePartitions()).
+//
+// A minimal, but valid, WebM file is synthesised in memory so frame framing
+// can be controlled exactly. The writer helpers below mirror the EBML encoding
+// produced by libwebm's own muxer.
+
+namespace encryption {
+
+typedef std::uint8_t byte;
+typedef std::vector<byte> Bytes;
+
+// Encodes a value as an EBML variable-length unsigned integer. Unknown sizes
+// are written with all value bits set.
+Bytes EncodeVarUInt(std::uint64_t value, bool unknown_size) {
+  long length = 1;
+  while (length < 8) {
+    const std::uint64_t max = (1ULL << (7 * length)) - 1;
+    if (unknown_size ? false : value < max)
+      break;
+    ++length;
+  }
+  const std::uint64_t marker = 1ULL << (7 * length);
+  const std::uint64_t encoded = unknown_size ? (marker - 1) : (value | marker);
+  Bytes out;
+  for (long i = length - 1; i >= 0; --i)
+    out.push_back(static_cast<byte>((encoded >> (8 * i)) & 0xFF));
+  return out;
+}
+
+// Encodes an EBML ID exactly as it is laid out in the file (leading marker bit
+// present).
+Bytes EncodeId(std::uint32_t id) {
+  Bytes out;
+  if (id <= 0xFF) {
+    out.push_back(static_cast<byte>(id));
+  } else if (id <= 0xFFFF) {
+    out.push_back(static_cast<byte>((id >> 8) & 0xFF));
+    out.push_back(static_cast<byte>(id & 0xFF));
+  } else if (id <= 0xFFFFFF) {
+    out.push_back(static_cast<byte>((id >> 16) & 0xFF));
+    out.push_back(static_cast<byte>((id >> 8) & 0xFF));
+    out.push_back(static_cast<byte>(id & 0xFF));
+  } else {
+    out.push_back(static_cast<byte>((id >> 24) & 0xFF));
+    out.push_back(static_cast<byte>((id >> 16) & 0xFF));
+    out.push_back(static_cast<byte>((id >> 8) & 0xFF));
+    out.push_back(static_cast<byte>(id & 0xFF));
+  }
+  return out;
+}
+
+void Append(Bytes* dst, const Bytes& src) {
+  dst->insert(dst->end(), src.begin(), src.end());
+}
+
+// Appends |id| sized |payload| as an EBML element.
+void Element(Bytes* out, std::uint32_t id, const Bytes& payload) {
+  Append(out, EncodeId(id));
+  Append(out, EncodeVarUInt(payload.size(), false));
+  Append(out, payload);
+}
+
+// Encodes an unsigned integer using the minimum number of bytes (which is how
+// the EBML writer emits integer elements; the length is not carried).
+Bytes EncodeUIntValue(std::uint64_t value) {
+  unsigned char buf[8];
+  int n = 1;
+  for (int i = 0; i < 8; ++i) {
+    buf[7 - i] = static_cast<byte>((value >> (8 * i)) & 0xFF);
+    if ((value >> (8 * i)) & 0xFF)
+      n = i + 1;
+  }
+  return Bytes(buf + 8 - n, buf + 8);
+}
+
+// Appends an unsigned integer element.
+void UInt(Bytes* out, std::uint32_t id, std::uint64_t value) {
+  Element(out, id, EncodeUIntValue(value));
+}
+
+// Appends a float64 element.
+void Float(Bytes* out, std::uint32_t id, double value) {
+  Bytes v(8);
+  std::memcpy(v.data(), &value, 8);
+  Element(out, id, v);
+}
+
+// Appends a binary element.
+void Binary(Bytes* out, std::uint32_t id, const Bytes& data) {
+  Element(out, id, data);
+}
+
+// Appends a UTF-8 string element.
+void Str(Bytes* out, std::uint32_t id, const std::string& s) {
+  Bytes v(s.begin(), s.end());
+  Element(out, id, v);
+}
+
+// Appends a master element whose payload is produced by |fn|.
+template <typename F>
+void Master(Bytes* out, std::uint32_t id, F fn) {
+  Bytes payload;
+  fn(&payload);
+  Element(out, id, payload);
+}
+
+Bytes BuildSegment(const Bytes& info, const Bytes& tracks,
+                   const Bytes& clusters) {
+  Bytes segment;
+  Append(&segment, info);
+  Append(&segment, tracks);
+  Append(&segment, clusters);
+  // A trailing empty Cluster keeps the block-bearing cluster from being the
+  // final bytes of the file, which the parser treats specially.
+  Bytes empty_cluster;
+  Element(&empty_cluster, libwebm::kMkvCluster, Bytes());
+  Append(&segment, empty_cluster);
+
+  Bytes file;
+  // EBML header.
+  Master(&file, libwebm::kMkvEBML, [](Bytes* h) {
+    UInt(h, libwebm::kMkvEBMLVersion, 1);
+    UInt(h, libwebm::kMkvEBMLReadVersion, 1);
+    UInt(h, libwebm::kMkvEBMLMaxIDLength, 4);
+    UInt(h, libwebm::kMkvEBMLMaxSizeLength, 8);
+    Str(h, libwebm::kMkvDocType, "webm");
+    UInt(h, libwebm::kMkvDocTypeVersion, 4);
+    UInt(h, libwebm::kMkvDocTypeReadVersion, 2);
+  });
+
+  // Segment with known size.
+  Append(&file, EncodeId(libwebm::kMkvSegment));
+  Append(&file, EncodeVarUInt(segment.size(), false));
+  Append(&file, segment);
+  return file;
+}
+
+Bytes BuildInfo() {
+  Bytes info;
+  Master(&info, libwebm::kMkvInfo, [](Bytes* i) {
+    UInt(i, libwebm::kMkvTimecodeScale, 1000000);
+    Float(i, libwebm::kMkvDuration, 1.0);
+    Str(i, libwebm::kMkvMuxingApp, "test");
+    Str(i, libwebm::kMkvWritingApp, "test");
+  });
+  return info;
+}
+
+// |encryption| selects whether the video track declares AES-CTR content
+// encryption. When true a ContentEncodings element with a WebM AES-CTR
+// ContentEncoding is written.
+Bytes BuildTracks(bool encryption) {
+  Bytes tracks;
+  Master(&tracks, libwebm::kMkvTracks, [encryption](Bytes* entries) {
+    Master(entries, libwebm::kMkvTrackEntry, [encryption](Bytes* t) {
+      UInt(t, libwebm::kMkvTrackNumber, 1);
+      UInt(t, libwebm::kMkvTrackUID, 1);
+      UInt(t, libwebm::kMkvTrackType, 1);  // video
+      UInt(t, libwebm::kMkvFlagLacing, 0);
+      Str(t, libwebm::kMkvCodecID, "V_VP9");
+      Master(t, libwebm::kMkvVideo, [](Bytes* v) {
+        UInt(v, libwebm::kMkvPixelWidth, 320);
+        UInt(v, libwebm::kMkvPixelHeight, 180);
+      });
+      if (encryption) {
+        Master(t, libwebm::kMkvContentEncodings, [](Bytes* e) {
+          Master(e, libwebm::kMkvContentEncoding, [](Bytes* ce) {
+            UInt(ce, libwebm::kMkvContentEncodingOrder, 0);
+            UInt(ce, libwebm::kMkvContentEncodingScope, 1);
+            UInt(ce, libwebm::kMkvContentEncodingType, 1);  // encryption
+            Master(ce, libwebm::kMkvContentEncryption, [](Bytes* enc) {
+              UInt(enc, libwebm::kMkvContentEncAlgo, 5);  // AES
+              Bytes key_id;
+              key_id.push_back(0x00);
+              key_id.push_back(0x11);
+              key_id.push_back(0x22);
+              key_id.push_back(0x33);
+              Binary(enc, libwebm::kMkvContentEncKeyID, key_id);
+              Master(enc, libwebm::kMkvContentEncAESSettings, [](Bytes* aes) {
+                UInt(aes, libwebm::kMkvAESSettingsCipherMode, 1);  // AES-CTR
+              });
+            });
+          });
+        });
+      }
+    });
+  });
+  return tracks;
+}
+
+// Builds a cluster (timecode 0) holding a single SimpleBlock for track 1 whose
+// frame payload is |frame|. |lacing| selects the block lacing mode.
+Bytes BuildCluster(const Bytes& frame, int lacing) {
+  Bytes simple_block;
+  // Track number 1 as a one-byte EBML vint (0x80 | 1), a signed 16-bit
+  // timecode (0), and the flags byte (keyframe bit plus lacing bits).
+  simple_block.push_back(0x81);
+  simple_block.push_back(0);
+  simple_block.push_back(0);
+  // Flags: keyframe bit plus the lacing bits.
+  simple_block.push_back(static_cast<byte>(0x80 | (lacing << 1)));
+  Append(&simple_block, frame);
+
+  Bytes cluster;
+  Master(&cluster, libwebm::kMkvCluster, [&simple_block](Bytes* c) {
+    UInt(c, libwebm::kMkvTimecode, 0);
+    Element(c, libwebm::kMkvSimpleBlock, simple_block);
+  });
+  return cluster;
+}
+
+// Builds an EBML-laced SimpleBlock payload carrying |frame| repeated
+// |frame_count| times. Frame sizes are equal, so the size deltas are zero.
+Bytes LacedFrame(const Bytes& frame, int frame_count) {
+  Bytes block;
+  block.push_back(0x81);  // track number 1 (EBML vint)
+  block.push_back(0);  // timecode high
+  block.push_back(0);  // timecode low
+  // Flags: keyframe + EBML lacing (3).
+  block.push_back(static_cast<byte>(0x80 | (3 << 1)));
+  // Number of frames minus one.
+  block.push_back(static_cast<byte>(frame_count - 1));
+  // First frame size as an unsigned integer, followed by the deltas of the
+  // next frame_count - 2 frames. The first size field's byte length sets the
+  // width used by the deltas; with equal frame sizes the deltas are zero.
+  const Bytes first_size = EncodeVarUInt(frame.size(), false);
+  const long width = static_cast<long>(first_size.size());
+  Append(&block, first_size);
+  // Signed delta is read as an unsigned vint value minus bias
+  // (2^(7*width - 1) - 1), so a zero delta is encoded as marker|bias.
+  const std::uint64_t bias = (1ULL << (7 * width - 1)) - 1;
+  const std::uint64_t zero_delta = (1ULL << (7 * width)) | bias;
+  for (int i = 1; i < frame_count - 1; ++i) {
+    for (long b = width - 1; b >= 0; --b)
+      block.push_back(static_cast<byte>((zero_delta >> (8 * b)) & 0xFF));
+  }
+  for (int i = 0; i < frame_count; ++i)
+    Append(&block, frame);
+  return block;
+}
+
+Bytes BuildLacedCluster(const Bytes& frame, int frame_count) {
+  const Bytes simple_block = LacedFrame(frame, frame_count);
+  Bytes cluster;
+  Master(&cluster, libwebm::kMkvCluster, [&simple_block](Bytes* c) {
+    UInt(c, libwebm::kMkvTimecode, 0);
+    Element(c, libwebm::kMkvSimpleBlock, simple_block);
+  });
+  return cluster;
+}
+
+// Signal byte values.
+const byte kEncryptedBit = 0x01;
+const byte kPartitionedBit = 0x02;
+
+Bytes SignalByte(byte value) {
+  Bytes b;
+  b.push_back(value);
+  return b;
+}
+
+Bytes Iv(std::uint64_t iv) {
+  Bytes b(8);
+  for (int i = 7; i >= 0; --i) {
+    b[7 - i] = static_cast<byte>((iv >> (8 * i)) & 0xFF);
+  }
+  return b;
+}
+
+void AppendPartitionOffset(Bytes* b, std::uint32_t offset) {
+  b->push_back(static_cast<byte>((offset >> 24) & 0xFF));
+  b->push_back(static_cast<byte>((offset >> 16) & 0xFF));
+  b->push_back(static_cast<byte>((offset >> 8) & 0xFF));
+  b->push_back(static_cast<byte>(offset & 0xFF));
+}
+
+// Builds a partitioned encrypted frame: signal byte, IV, partition count and
+// offset table followed by |payload|.
+Bytes PartitionedFrame(const Bytes& payload,
+                       const std::vector<std::uint32_t>& offsets) {
+  Bytes frame;
+  Append(&frame, SignalByte(kEncryptedBit | kPartitionedBit));
+  Append(&frame, Iv(0x0102030405060708ULL));
+  frame.push_back(static_cast<byte>(offsets.size()));
+  for (std::size_t i = 0; i < offsets.size(); ++i)
+    AppendPartitionOffset(&frame, offsets[i]);
+  Append(&frame, payload);
+  return frame;
+}
+
+// Builds a whole-frame encrypted (unpartitioned) frame.
+Bytes WholeEncryptedFrame(const Bytes& payload) {
+  Bytes frame;
+  Append(&frame, SignalByte(kEncryptedBit));
+  Append(&frame, Iv(0x0102030405060708ULL));
+  Append(&frame, payload);
+  return frame;
+}
+
+}  // namespace encryption
+
+using encryption::Append;
+using encryption::Bytes;
+using encryption::Iv;
+using encryption::kEncryptedBit;
+using encryption::kPartitionedBit;
+using encryption::SignalByte;
+
+// Base fixture that writes a synthesised WebM file and loads it with the
+// parser. Subclasses configure |encryption_| before calling LoadSegment().
+class EncryptionTest : public ParserTest {
+ protected:
+  EncryptionTest() : encryption_(true) {}
+
+  ~EncryptionTest() override {
+    if (!filename_.empty())
+      std::remove(filename_.c_str());
+  }
+
+  // Writes |clusters| with the configured track encryption to a temporary file
+  // and loads it. Returns true on success.
+  bool LoadSegment(const encryption::Bytes& clusters) {
+    const encryption::Bytes file = encryption::BuildSegment(
+        encryption::BuildInfo(), encryption::BuildTracks(encryption_),
+        clusters);
+    filename_ = libwebm::GetTempFileName();
+    FILE* f = std::fopen(filename_.c_str(), "wb");
+    if (f == NULL)
+      return false;
+    const bool wrote =
+        std::fwrite(file.data(), 1, file.size(), f) == file.size();
+    std::fclose(f);
+    if (!wrote)
+      return false;
+
+    if (reader_.Open(filename_.c_str()))
+      return false;
+    is_reader_open_ = true;
+    pos_ = 0;
+    mkvparser::EBMLHeader ebml_header;
+    if (ebml_header.Parse(&reader_, pos_) < 0)
+      return false;
+    if (mkvparser::Segment::CreateInstance(&reader_, pos_, segment_))
+      return false;
+    return segment_->Load() >= 0;
+  }
+
+  // Returns the first block of the first cluster, or NULL on failure.
+  const Block* FirstBlock() {
+    const Cluster* const cluster = segment_->GetFirst();
+    if (cluster == NULL || cluster->EOS())
+      return NULL;
+    const BlockEntry* entry = NULL;
+    if (cluster->GetFirst(entry) != 0 || entry == NULL || entry->EOS())
+      return NULL;
+    return entry->GetBlock();
+  }
+
+  const Track* FirstTrack() {
+    const Tracks* const tracks = segment_->GetTracks();
+    if (tracks == NULL)
+      return NULL;
+    return tracks->GetTrackByIndex(0);
+  }
+
+  bool encryption_;
+};
+
+TEST_F(EncryptionTest, UnencryptedTrackIsNotSupported) {
+  encryption_ = false;
+  const encryption::Bytes payload = {{0xAA, 0xBB, 0xCC, 0xDD}};
+  const encryption::Bytes frame = encryption::WholeEncryptedFrame(payload);
+  ASSERT_TRUE(LoadSegment(encryption::BuildCluster(frame, 0)));
+
+  const Track* const track = FirstTrack();
+  ASSERT_NE(nullptr, track);
+  EXPECT_FALSE(track->IsWebMEncrypted());
+
+  const Block* const block = FirstBlock();
+  ASSERT_NE(nullptr, block);
+  const Block::Frame& f = block->GetFrame(0);
+
+  Block::EncryptedFrameInfo info;
+  EXPECT_EQ(mkvparser::E_ENCRYPTION_NOT_SUPPORTED,
+            block->ParsePartitions(&reader_, *track, f, &info));
+  EXPECT_TRUE(info.partitions.empty());
+}
+
+TEST_F(EncryptionTest, WholeFrameEncrypted) {
+  const encryption::Bytes payload = {{0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02}};
+  const encryption::Bytes frame = encryption::WholeEncryptedFrame(payload);
+  ASSERT_TRUE(LoadSegment(encryption::BuildCluster(frame, 0)));
+
+  const Track* const track = FirstTrack();
+  ASSERT_NE(nullptr, track);
+  EXPECT_TRUE(track->IsWebMEncrypted());
+
+  const Block* const block = FirstBlock();
+  ASSERT_NE(nullptr, block);
+  EXPECT_EQ(1, block->GetFrameCount());
+  const Block::Frame& f = block->GetFrame(0);
+  EXPECT_EQ(static_cast<long>(frame.size()), f.len);
+
+  Block::EncryptedFrameInfo info;
+  ASSERT_EQ(0, block->ParsePartitions(&reader_, *track, f, &info));
+
+  EXPECT_TRUE(info.encrypted);
+  EXPECT_FALSE(info.partitioned);
+  EXPECT_EQ(static_cast<long long>(f.pos), info.frame_pos);
+  EXPECT_EQ(f.len, info.frame_len);
+  EXPECT_EQ(mkvparser::kFrameSignalByteSize, info.iv_offset);
+  EXPECT_EQ(mkvparser::kFrameIvSize, info.iv_len);
+  const unsigned char expected_iv[8] = {0x01, 0x02, 0x03, 0x04,
+                                        0x05, 0x06, 0x07, 0x08};
+  EXPECT_EQ(0, std::memcmp(expected_iv, info.iv, 8));
+  EXPECT_EQ(-1, info.partition_table_offset);
+  EXPECT_EQ(0, info.partition_table_len);
+  EXPECT_EQ(0, info.partition_count);
+
+  // Payload is everything after the signal byte and IV.
+  const long payload_offset =
+      mkvparser::kFrameSignalByteSize + mkvparser::kFrameIvSize;
+  EXPECT_EQ(f.pos + payload_offset, info.payload_offset);
+  EXPECT_EQ(static_cast<long long>(payload.size()), info.payload_len);
+
+  ASSERT_EQ(1u, info.partitions.size());
+  EXPECT_EQ(0, info.partitions[0].offset);
+  EXPECT_EQ(static_cast<long>(payload.size()), info.partitions[0].len);
+  EXPECT_TRUE(info.partitions[0].encrypted);
+}
+
+TEST_F(EncryptionTest, SubSamplePartitioned) {
+  // 24 byte payload, four partitions => five alternating sections:
+  //   clear[0,4) cipher[4,8) clear[8,16) cipher[16,20) clear[20,24)
+  const std::vector<std::uint8_t> raw = {0,  1,  2,  3,  4,  5,  6,  7,
+                                         8,  9,  10, 11, 12, 13, 14, 15,
+                                         16, 17, 18, 19, 20, 21, 22, 23};
+  const encryption::Bytes payload(raw.begin(), raw.end());
+  const encryption::Bytes frame =
+      encryption::PartitionedFrame(payload, {4, 8, 16, 20});
+  ASSERT_TRUE(LoadSegment(encryption::BuildCluster(frame, 0)));
+
+  const Track* const track = FirstTrack();
+  ASSERT_NE(nullptr, track);
+  const Block* const block = FirstBlock();
+  ASSERT_NE(nullptr, block);
+  const Block::Frame& f = block->GetFrame(0);
+
+  Block::EncryptedFrameInfo info;
+  ASSERT_EQ(0, block->ParsePartitions(&reader_, *track, f, &info));
+
+  EXPECT_TRUE(info.encrypted);
+  EXPECT_TRUE(info.partitioned);
+  EXPECT_EQ(4, info.partition_count);
+  EXPECT_EQ(4 * mkvparser::kFramePartitionOffsetSize, info.partition_table_len);
+  EXPECT_EQ(static_cast<long>(1 + 8 + 1 + 4 * 4),
+            info.partition_table_offset + info.partition_table_len);
+  EXPECT_EQ(static_cast<long long>(raw.size()), info.payload_len);
+
+  // Five sections, none empty.
+  ASSERT_EQ(5u, info.partitions.size());
+  EXPECT_EQ(0, info.partitions[0].offset);
+  EXPECT_EQ(4, info.partitions[0].len);
+  EXPECT_FALSE(info.partitions[0].encrypted);
+
+  EXPECT_EQ(4, info.partitions[1].offset);
+  EXPECT_EQ(4, info.partitions[1].len);
+  EXPECT_TRUE(info.partitions[1].encrypted);
+
+  EXPECT_EQ(8, info.partitions[2].offset);
+  EXPECT_EQ(8, info.partitions[2].len);
+  EXPECT_FALSE(info.partitions[2].encrypted);
+
+  EXPECT_EQ(16, info.partitions[3].offset);
+  EXPECT_EQ(4, info.partitions[3].len);
+  EXPECT_TRUE(info.partitions[3].encrypted);
+
+  EXPECT_EQ(20, info.partitions[4].offset);
+  EXPECT_EQ(4, info.partitions[4].len);
+  EXPECT_FALSE(info.partitions[4].encrypted);
+
+  // The ranges tile the payload without gaps or overlap and never exceed it.
+  long expected_offset = 0;
+  for (std::size_t i = 0; i < info.partitions.size(); ++i) {
+    EXPECT_EQ(expected_offset, info.partitions[i].offset);
+    expected_offset += info.partitions[i].len;
+  }
+  EXPECT_EQ(static_cast<long>(raw.size()), expected_offset);
+}
+
+TEST_F(EncryptionTest, SinglePartitionOffsetSplitsPayload) {
+  const encryption::Bytes payload = {{1, 2, 3, 4, 5, 6, 7, 8}};
+  // A single partition boundary yields a clear section followed by a cipher
+  // section that extends to the end of the payload.
+  const encryption::Bytes frame = encryption::PartitionedFrame(payload, {3});
+  ASSERT_TRUE(LoadSegment(encryption::BuildCluster(frame, 0)));
+
+  const Track* const track = FirstTrack();
+  ASSERT_NE(nullptr, track);
+  const Block* const block = FirstBlock();
+  ASSERT_NE(nullptr, block);
+  const Block::Frame& f = block->GetFrame(0);
+
+  Block::EncryptedFrameInfo info;
+  ASSERT_EQ(0, block->ParsePartitions(&reader_, *track, f, &info));
+  ASSERT_EQ(2u, info.partitions.size());
+  EXPECT_FALSE(info.partitions[0].encrypted);
+  EXPECT_EQ(0, info.partitions[0].offset);
+  EXPECT_EQ(3, info.partitions[0].len);
+  EXPECT_TRUE(info.partitions[1].encrypted);
+  EXPECT_EQ(3, info.partitions[1].offset);
+  EXPECT_EQ(5, info.partitions[1].len);
+}
+
+TEST_F(EncryptionTest, ClearFrameCarriesSignalByte) {
+  // Signal byte present but the frame itself is not encrypted. The signal byte
+  // is framing; the rest is clear media.
+  encryption::Bytes clear_frame = encryption::SignalByte(0);
+  clear_frame.push_back(0x10);
+  clear_frame.push_back(0x20);
+  ASSERT_TRUE(LoadSegment(encryption::BuildCluster(clear_frame, 0)));
+
+  const Track* const track = FirstTrack();
+  ASSERT_NE(nullptr, track);
+  const Block* const block = FirstBlock();
+  ASSERT_NE(nullptr, block);
+  const Block::Frame& f = block->GetFrame(0);
+
+  Block::EncryptedFrameInfo info;
+  ASSERT_EQ(0, block->ParsePartitions(&reader_, *track, f, &info));
+  EXPECT_FALSE(info.encrypted);
+  EXPECT_FALSE(info.partitioned);
+  EXPECT_EQ(-1, info.iv_offset);
+  EXPECT_EQ(0, info.iv_len);
+  EXPECT_EQ(2, info.payload_len);
+  ASSERT_EQ(1u, info.partitions.size());
+  EXPECT_EQ(0, info.partitions[0].offset);
+  EXPECT_EQ(2, info.partitions[0].len);
+  EXPECT_FALSE(info.partitions[0].encrypted);
+}
+
+TEST_F(EncryptionTest, TrailingPartitionOffsetTilesToEnd) {
+  // The last section always extends to the end of the payload, regardless of
+  // the last partition offset.
+  const std::vector<std::uint8_t> raw(10, 0x42);
+  const encryption::Bytes payload(raw.begin(), raw.end());
+  const encryption::Bytes frame = encryption::PartitionedFrame(payload, {2, 6});
+  ASSERT_TRUE(LoadSegment(encryption::BuildCluster(frame, 0)));
+
+  const Track* const track = FirstTrack();
+  ASSERT_NE(nullptr, track);
+  const Block* const block = FirstBlock();
+  ASSERT_NE(nullptr, block);
+  const Block::Frame& f = block->GetFrame(0);
+
+  Block::EncryptedFrameInfo info;
+  ASSERT_EQ(0, block->ParsePartitions(&reader_, *track, f, &info));
+  // clear[0,2) cipher[2,6) clear[6,10)
+  ASSERT_EQ(3u, info.partitions.size());
+  EXPECT_FALSE(info.partitions[0].encrypted);
+  EXPECT_EQ(2, info.partitions[0].len);
+  EXPECT_TRUE(info.partitions[1].encrypted);
+  EXPECT_EQ(4, info.partitions[1].len);
+  EXPECT_FALSE(info.partitions[2].encrypted);
+  EXPECT_EQ(4, info.partitions[2].len);
+}
+
+TEST_F(EncryptionTest, OffsetsExtendingBeyondPayloadRejected) {
+  const std::vector<std::uint8_t> raw(8, 0);
+  const encryption::Bytes payload(raw.begin(), raw.end());
+  const encryption::Bytes frame = encryption::PartitionedFrame(payload, {10});
+  ASSERT_TRUE(LoadSegment(encryption::BuildCluster(frame, 0)));
+
+  const Track* const track = FirstTrack();
+  ASSERT_NE(nullptr, track);
+  const Block* const block = FirstBlock();
+  ASSERT_NE(nullptr, block);
+  const Block::Frame& f = block->GetFrame(0);
+
+  Block::EncryptedFrameInfo info;
+  EXPECT_EQ(mkvparser::E_FILE_FORMAT_INVALID,
+            block->ParsePartitions(&reader_, *track, f, &info));
+  EXPECT_TRUE(info.partitions.empty());
+}
+
+TEST_F(EncryptionTest, DecreasingOffsetsRejected) {
+  const std::vector<std::uint8_t> raw(8, 0);
+  const encryption::Bytes payload(raw.begin(), raw.end());
+  const encryption::Bytes frame = encryption::PartitionedFrame(payload, {5, 3});
+  ASSERT_TRUE(LoadSegment(encryption::BuildCluster(frame, 0)));
+
+  const Track* const track = FirstTrack();
+  ASSERT_NE(nullptr, track);
+  const Block* const block = FirstBlock();
+  ASSERT_NE(nullptr, block);
+  const Block::Frame& f = block->GetFrame(0);
+
+  Block::EncryptedFrameInfo info;
+  EXPECT_EQ(mkvparser::E_FILE_FORMAT_INVALID,
+            block->ParsePartitions(&reader_, *track, f, &info));
+  EXPECT_TRUE(info.partitions.empty());
+}
+
+TEST_F(EncryptionTest, TruncatedIvRejected) {
+  // Signal byte advertises encryption but there are fewer than 8 bytes for
+  // the IV.
+  const encryption::Bytes frame = encryption::SignalByte(kEncryptedBit);
+  ASSERT_TRUE(LoadSegment(encryption::BuildCluster(frame, 0)));
+
+  const Track* const track = FirstTrack();
+  ASSERT_NE(nullptr, track);
+  const Block* const block = FirstBlock();
+  ASSERT_NE(nullptr, block);
+  const Block::Frame& f = block->GetFrame(0);
+
+  Block::EncryptedFrameInfo info;
+  EXPECT_EQ(mkvparser::E_FILE_FORMAT_INVALID,
+            block->ParsePartitions(&reader_, *track, f, &info));
+  EXPECT_TRUE(info.partitions.empty());
+}
+
+TEST_F(EncryptionTest, PartitionTableOverrunsFrameRejected) {
+  // Two partition offsets are declared but only one fits before the payload.
+  const std::vector<std::uint8_t> raw = {0, 0};
+  const encryption::Bytes payload(raw.begin(), raw.end());
+  encryption::Bytes frame;
+  Append(&frame, encryption::SignalByte(kEncryptedBit | kPartitionedBit));
+  Append(&frame, encryption::Iv(0));
+  frame.push_back(2);  // two partitions
+  encryption::AppendPartitionOffset(&frame, 0);  // only one offset
+  encryption::Append(&frame, payload);
+  ASSERT_TRUE(LoadSegment(encryption::BuildCluster(frame, 0)));
+
+  const Track* const track = FirstTrack();
+  ASSERT_NE(nullptr, track);
+  const Block* const block = FirstBlock();
+  ASSERT_NE(nullptr, block);
+  const Block::Frame& f = block->GetFrame(0);
+
+  Block::EncryptedFrameInfo info;
+  EXPECT_EQ(mkvparser::E_FILE_FORMAT_INVALID,
+            block->ParsePartitions(&reader_, *track, f, &info));
+  EXPECT_TRUE(info.partitions.empty());
+}
+
+TEST_F(EncryptionTest, ZeroPartitionCountRejected) {
+  encryption::Bytes frame;
+  Append(&frame, encryption::SignalByte(kEncryptedBit | kPartitionedBit));
+  Append(&frame, encryption::Iv(0));
+  frame.push_back(0);  // zero partitions
+  frame.push_back(0x01);  // payload
+  ASSERT_TRUE(LoadSegment(encryption::BuildCluster(frame, 0)));
+
+  const Track* const track = FirstTrack();
+  ASSERT_NE(nullptr, track);
+  const Block* const block = FirstBlock();
+  ASSERT_NE(nullptr, block);
+  const Block::Frame& f = block->GetFrame(0);
+
+  Block::EncryptedFrameInfo info;
+  EXPECT_EQ(mkvparser::E_FILE_FORMAT_INVALID,
+            block->ParsePartitions(&reader_, *track, f, &info));
+  EXPECT_TRUE(info.partitions.empty());
+}
+
+TEST_F(EncryptionTest, LacedBlockEachFrameParsedIndependently) {
+  // An EBML-laced block holding three encrypted frames. Each frame carries its
+  // own signal byte/IV framing and must be partitioned independently.
+  const std::vector<std::uint8_t> raw(12, 0x33);
+  const encryption::Bytes payload(raw.begin(), raw.end());
+  const encryption::Bytes frame = encryption::PartitionedFrame(payload, {3, 8});
+  const int kFrameCount = 3;
+  ASSERT_TRUE(LoadSegment(encryption::BuildLacedCluster(frame, kFrameCount)));
+
+  const Track* const track = FirstTrack();
+  ASSERT_NE(nullptr, track);
+  EXPECT_TRUE(track->IsWebMEncrypted());
+
+  const Block* const block = FirstBlock();
+  ASSERT_NE(nullptr, block);
+  EXPECT_EQ(kFrameCount, block->GetFrameCount());
+
+  for (int i = 0; i < kFrameCount; ++i) {
+    const Block::Frame& f = block->GetFrame(i);
+    EXPECT_EQ(static_cast<long>(frame.size()), f.len);
+
+    Block::EncryptedFrameInfo info;
+    ASSERT_EQ(0, block->ParsePartitions(&reader_, *track, f, &info))
+        << "frame " << i;
+    EXPECT_EQ(static_cast<long long>(f.pos), info.frame_pos);
+    EXPECT_EQ(2, info.partition_count);
+    EXPECT_EQ(static_cast<long long>(raw.size()), info.payload_len);
+    // clear[0,3) cipher[3,8) clear[8,12)
+    ASSERT_EQ(3u, info.partitions.size());
+    EXPECT_FALSE(info.partitions[0].encrypted);
+    EXPECT_EQ(3, info.partitions[0].len);
+    EXPECT_TRUE(info.partitions[1].encrypted);
+    EXPECT_EQ(5, info.partitions[1].len);
+    EXPECT_FALSE(info.partitions[2].encrypted);
+    EXPECT_EQ(4, info.partitions[2].len);
+  }
+}
+
+TEST_F(EncryptionTest, RawFrameApiPreserved) {
+  // The low-level frame read must still return the raw payload including the
+  // container framing, so existing unencrypted media reading is unaffected.
+  const encryption::Bytes payload = {{0x11, 0x22, 0x33, 0x44}};
+  const encryption::Bytes frame = encryption::WholeEncryptedFrame(payload);
+  ASSERT_TRUE(LoadSegment(encryption::BuildCluster(frame, 0)));
+
+  const Block* const block = FirstBlock();
+  ASSERT_NE(nullptr, block);
+  const Block::Frame& f = block->GetFrame(0);
+  ASSERT_EQ(static_cast<long>(frame.size()), f.len);
+
+  std::vector<unsigned char> raw(frame.size());
+  ASSERT_EQ(0, f.Read(&reader_, raw.data()));
+  EXPECT_EQ(frame, raw);
+}
+
+TEST_F(EncryptionTest, NullArgumentsRejected) {
+  const encryption::Bytes payload = {{0x01}};
+  const encryption::Bytes frame = encryption::WholeEncryptedFrame(payload);
+  ASSERT_TRUE(LoadSegment(encryption::BuildCluster(frame, 0)));
+
+  const Track* const track = FirstTrack();
+  ASSERT_NE(nullptr, track);
+  const Block* const block = FirstBlock();
+  ASSERT_NE(nullptr, block);
+  const Block::Frame& f = block->GetFrame(0);
+
+  EXPECT_EQ(mkvparser::E_PARSE_FAILED,
+            block->ParsePartitions(NULL, *track, f, NULL));
+}
+
+TEST_F(EncryptionTest, ForeignFrameRejected) {
+  const encryption::Bytes payload = {{0x01}};
+  const encryption::Bytes frame = encryption::WholeEncryptedFrame(payload);
+  ASSERT_TRUE(LoadSegment(encryption::BuildCluster(frame, 0)));
+
+  const Track* const track = FirstTrack();
+  ASSERT_NE(nullptr, track);
+  const Block* const block = FirstBlock();
+  ASSERT_NE(nullptr, block);
+
+  Block::Frame foreign;
+  foreign.pos = 0;
+  foreign.len = 8;
+  EXPECT_EQ(mkvparser::E_PARSE_FAILED,
+            block->ParsePartitions(&reader_, *track, foreign, NULL));
 }
 
 }  // namespace test

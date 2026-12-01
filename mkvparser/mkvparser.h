@@ -9,12 +9,29 @@
 #define MKVPARSER_MKVPARSER_H_
 
 #include <cstddef>
+#include <vector>
 
 namespace mkvparser {
 
 const int E_PARSE_FAILED = -1;
 const int E_FILE_FORMAT_INVALID = -2;
 const int E_BUFFER_NOT_FULL = -3;
+const int E_ENCRYPTION_NOT_SUPPORTED = -4;
+
+// WebM encrypted frame framing (see
+// http://www.webmproject.org/docs/webm-encryption/). Each frame in an
+// encrypted track begins with a 1 byte signal byte. When the encrypted bit is
+// set the frame also carries an 8 byte initialization vector. When the
+// partitioned bit is also set, a 1 byte partition count follows the IV,
+// followed by that many big-endian 32-bit partition offsets. The signal byte,
+// IV and partition table are container framing and are not part of the media
+// payload.
+const int kFrameSignalByteSize = 1;
+const int kFrameIvSize = 8;
+const int kFramePartitionCountSize = 1;
+const int kFramePartitionOffsetSize = 4;
+const unsigned char kFrameSignalEncrypted = 0x1;
+const unsigned char kFrameSignalPartitioned = 0x2;
 
 class IMkvReader {
  public:
@@ -101,6 +118,75 @@ class Block {
   };
 
   const Frame& GetFrame(int frame_index) const;
+
+  // Describes one contiguous byte range of a frame payload as either
+  // plaintext (clear) or ciphertext, expressed as an offset relative to the
+  // start of the media payload (frame.pos + the container framing) and a
+  // length in bytes.
+  struct FramePartition {
+    long offset;
+    long len;
+    // True when the bytes in this range are ciphertext that must be handed to
+    // the decryptor; false when they may be used directly.
+    bool encrypted;
+  };
+
+  // Expanded description of the WebM encryption framing that prefixes a frame
+  // of an encrypted track. The clear/cipher ranges in |partitions| exactly
+  // tile the media payload described by |payload_offset|/|payload_len|; no
+  // range extends beyond the frame's bytes.
+  struct EncryptedFrameInfo {
+    EncryptedFrameInfo();
+
+    // Absolute offset of the frame within the reader (Block::Frame::pos) and
+    // the total size of the frame including the container framing.
+    long long frame_pos;
+    long frame_len;
+
+    // Container framing, offsets relative to frame_pos.
+    bool encrypted;  // Encryption bit set in the signal byte.
+    bool partitioned;  // Sub-sample partitioning bit set in the signal byte.
+    long iv_offset;  // Offset of the IV, or -1 when no IV is present.
+    long iv_len;  // Length of the IV (0 when no IV is present).
+    long partition_table_offset;  // Offset of the partition table, or -1.
+    long partition_table_len;  // Size of the partition table in bytes.
+    int partition_count;  // Number of partition offsets in the table.
+
+    // Initialization vector bytes copied from the frame. Only the first
+    // |iv_len| bytes are valid.
+    unsigned char iv[kFrameIvSize];
+
+    // Absolute offset and length of the media payload that the clear and cipher
+    // ranges describe. This excludes the signal byte, IV and partition table
+    // and is the data a demuxer exposes to a decoder.
+    long long payload_offset;
+    long payload_len;
+
+    // Clear/cipher ranges tiling the payload, in payload order, with no gaps
+    // or overlaps. For a frame that is encrypted without partitioning there is
+    // a single full-payload cipher range. For a sub-sample frame the sections
+    // alternate starting with clear, following the partition offsets, and the
+    // last section runs to the end of the payload. Empty (zero-length)
+    // sections are omitted, so the ranges may not literally begin and end with
+    // a clear entry when an adjacent section has no bytes. A frame that
+    // carries a signal byte but is itself left unencrypted has a single
+    // full-payload clear range.
+    std::vector<FramePartition> partitions;
+  };
+
+  // Parses the encryption framing of |frame| (which must be one of the frames
+  // returned by GetFrame()) using the encryption declared by |track| and, when
+  // |info| is non-NULL, fills it with the initialization vector location and
+  // the clear/cipher ranges. Returns 0 on success, E_FILE_FORMAT_INVALID when
+  // the frame has a malformed or inconsistent structure,
+  // E_ENCRYPTION_NOT_SUPPORTED when the track does not declare AES-CTR WebM
+  // encryption (the frame is plain media and no partitions are produced), and
+  // E_PARSE_FAILED for misuse (null arguments, unparsed block or a frame not
+  // belonging to this block). This does not consume or modify the frame; the
+  // raw payload (including the container framing) remains available through
+  // GetFrame()/Frame::Read().
+  long ParsePartitions(IMkvReader* pReader, const Track& track,
+                       const Frame& frame, EncryptedFrameInfo* info) const;
 
   long long GetDiscardPadding() const;
 
@@ -386,6 +472,12 @@ class Track {
 
   const ContentEncoding* GetContentEncodingByIndex(unsigned long idx) const;
   unsigned long GetContentEncodingCount() const;
+
+  // Returns true when this track declares WebM encryption: a ContentEncoding
+  // containing a ContentEncryption whose algorithm is AES with (default) CTR
+  // cipher mode. Frames of such a track carry the signal byte/IV/partition
+  // framing parsed by Block::ParsePartitions().
+  bool IsWebMEncrypted() const;
 
   long ParseContentEncodingsEntry(long long start, long long size);
 

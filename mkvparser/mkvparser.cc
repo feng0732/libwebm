@@ -4930,6 +4930,36 @@ unsigned long Track::GetContentEncodingCount() const {
   return static_cast<unsigned long>(count);
 }
 
+bool Track::IsWebMEncrypted() const {
+  // Presence of a ContentEncryption element declaring AES with the CTR cipher
+  // mode is what makes a track's frames carry the WebM signal byte/IV framing.
+  // This mirrors how demuxers discriminate encrypted WebM tracks; the
+  // optional ContentEncAESSettings is treated as CTR when absent.
+  const unsigned long count = GetContentEncodingCount();
+  for (unsigned long i = 0; i < count; ++i) {
+    const ContentEncoding* const encoding = GetContentEncodingByIndex(i);
+    if (encoding == NULL)
+      continue;
+
+    const unsigned long encryptions = encoding->GetEncryptionCount();
+    for (unsigned long j = 0; j < encryptions; ++j) {
+      const ContentEncoding::ContentEncryption* const encryption =
+          encoding->GetEncryptionByIndex(j);
+      if (encryption == NULL)
+        continue;
+
+      // ContentEncAlgo 5 == AES; the only supported AES cipher mode is
+      // AES-CTR (1).
+      if (encryption->algo == 5 &&
+          encryption->aes_settings.cipher_mode == ContentEncoding::kCTR) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 long Track::ParseContentEncodingsEntry(long long start, long long size) {
   IMkvReader* const pReader = m_pSegment->m_pReader;
   assert(pReader);
@@ -7671,6 +7701,22 @@ Block::Block(long long start, long long size_, long long discard_padding)
       m_addition_count(0),
       m_discard_padding(discard_padding) {}
 
+Block::EncryptedFrameInfo::EncryptedFrameInfo()
+    : frame_pos(0),
+      frame_len(0),
+      encrypted(false),
+      partitioned(false),
+      iv_offset(-1),
+      iv_len(0),
+      partition_table_offset(-1),
+      partition_table_len(0),
+      partition_count(0),
+      payload_offset(0),
+      payload_len(0),
+      partitions() {
+  memset(iv, 0, sizeof(iv));
+}
+
 Block::~Block() {
   delete[] m_frames;
   for (long i = 0; i < m_addition_count; ++i)
@@ -7793,6 +7839,198 @@ long Block::ParseAdditions(IMkvReader* pReader, long long start,
         return E_FILE_FORMAT_INVALID;
     }
     pos += sz;
+  }
+
+  return 0;
+}
+
+long Block::ParsePartitions(IMkvReader* pReader, const Track& track,
+                            const Frame& frame,
+                            EncryptedFrameInfo* info) const {
+  if (pReader == NULL || m_frames == NULL || m_frame_count <= 0)
+    return E_PARSE_FAILED;
+
+  // Only frames that belong to this block may be described. Verify the frame
+  // reference and its length so a caller cannot obtain ranges that exceed the
+  // frame's bytes.
+  if (&frame < m_frames || &frame >= m_frames + m_frame_count)
+    return E_PARSE_FAILED;
+  if (frame.len <= 0)
+    return E_FILE_FORMAT_INVALID;
+
+  if (!track.IsWebMEncrypted())
+    return E_ENCRYPTION_NOT_SUPPORTED;
+
+  const long long frame_stop = frame.pos + frame.len;
+  if (frame.pos < 0 || frame_stop > m_start + m_size)
+    return E_FILE_FORMAT_INVALID;
+
+  if (frame.len < kFrameSignalByteSize)
+    return E_FILE_FORMAT_INVALID;
+
+  unsigned char signal_byte = 0;
+  if (pReader->Read(frame.pos, kFrameSignalByteSize, &signal_byte))
+    return E_FILE_FORMAT_INVALID;
+
+  // Container framing for this frame, as offsets relative to frame.pos.
+  const bool encrypted = (signal_byte & kFrameSignalEncrypted) != 0;
+  bool partitioned = false;
+  long iv_offset = -1;
+  long iv_len = 0;
+  long partition_table_offset = -1;
+  long partition_table_len = 0;
+  int partition_count = 0;
+  unsigned char iv[kFrameIvSize] = {0};
+
+  if (encrypted) {
+    // The IV immediately follows the signal byte.
+    iv_offset = kFrameSignalByteSize;
+    iv_len = kFrameIvSize;
+    if (static_cast<long long>(iv_offset) + iv_len > frame.len)
+      return E_FILE_FORMAT_INVALID;
+    if (pReader->Read(frame.pos + iv_offset, iv_len, iv))
+      return E_FILE_FORMAT_INVALID;
+
+    if (signal_byte & kFrameSignalPartitioned) {
+      partitioned = true;
+
+      const long long count_offset = static_cast<long long>(iv_offset) + iv_len;
+      if (count_offset + kFramePartitionCountSize > frame.len)
+        return E_FILE_FORMAT_INVALID;
+
+      unsigned char count = 0;
+      if (pReader->Read(frame.pos + count_offset, kFramePartitionCountSize,
+                        &count))
+        return E_FILE_FORMAT_INVALID;
+      partition_count = count;
+
+      partition_table_offset = static_cast<long>(count_offset) + 1;
+      partition_table_len = partition_count * kFramePartitionOffsetSize;
+      if (static_cast<long long>(partition_table_offset) + partition_table_len >
+          frame.len)
+        return E_FILE_FORMAT_INVALID;
+
+      // A partitioned frame must retain at least one payload byte; with zero
+      // partitions there is no offset data and nothing to partition.
+      if (partition_count <= 0 ||
+          static_cast<long long>(partition_table_offset) +
+                  partition_table_len >=
+              frame.len) {
+        return E_FILE_FORMAT_INVALID;
+      }
+    }
+  }
+
+  // Offset of the first payload byte, relative to frame.pos. For a clear
+  // frame only the signal byte is framing; for an encrypted frame the IV (and
+  // any partition table) follow the signal byte.
+  long long payload_start = kFrameSignalByteSize;
+  if (encrypted) {
+    if (partitioned) {
+      payload_start =
+          static_cast<long long>(partition_table_offset) + partition_table_len;
+    } else {
+      payload_start = static_cast<long long>(iv_offset) + iv_len;
+    }
+  }
+  const long long payload_len = frame.len - payload_start;
+  if (payload_start > frame.len || payload_len < 0)
+    return E_FILE_FORMAT_INVALID;
+
+  // Build the clear/cipher ranges. Partition offsets are big-endian 32-bit
+  // values relative to the start of the payload and must be non-decreasing.
+  std::vector<FramePartition> partitions;
+
+  if (!encrypted) {
+    // The signal byte is present but the frame itself is clear text: all of
+    // the payload may be used directly.
+    if (payload_len > 0) {
+      FramePartition clear;
+      clear.offset = 0;
+      clear.len = static_cast<long>(payload_len);
+      clear.encrypted = false;
+      partitions.push_back(clear);
+    }
+  } else if (!partitioned) {
+    // Whole-frame encryption: the entire payload is ciphertext.
+    if (payload_len > 0) {
+      FramePartition cipher;
+      cipher.offset = 0;
+      cipher.len = static_cast<long>(payload_len);
+      cipher.encrypted = true;
+      partitions.push_back(cipher);
+    }
+  } else {
+    long long previous = 0;
+    long long clear_start = 0;
+    bool have_open_clear = true;  // Section 0 is always clear.
+
+    for (int i = 0; i < partition_count; ++i) {
+      unsigned char raw[kFramePartitionOffsetSize];
+      if (pReader->Read(
+              frame.pos + partition_table_offset +
+                  static_cast<long long>(i) * kFramePartitionOffsetSize,
+              kFramePartitionOffsetSize, raw)) {
+        return E_FILE_FORMAT_INVALID;
+      }
+      const uint32_t offset = (static_cast<uint32_t>(raw[0]) << 24) |
+                              (static_cast<uint32_t>(raw[1]) << 16) |
+                              (static_cast<uint32_t>(raw[2]) << 8) |
+                              static_cast<uint32_t>(raw[3]);
+
+      if (static_cast<long long>(offset) > payload_len || offset < previous)
+        return E_FILE_FORMAT_INVALID;
+
+      if (have_open_clear) {
+        // Close the clear section that started at |clear_start|.
+        if (offset > clear_start) {
+          FramePartition p;
+          p.offset = static_cast<long>(clear_start);
+          p.len = static_cast<long>(offset - clear_start);
+          p.encrypted = false;
+          partitions.push_back(p);
+        }
+        clear_start = offset;
+        have_open_clear = false;
+      } else {
+        // Close the cipher section that started at |clear_start|.
+        if (offset > clear_start) {
+          FramePartition p;
+          p.offset = static_cast<long>(clear_start);
+          p.len = static_cast<long>(offset - clear_start);
+          p.encrypted = true;
+          partitions.push_back(p);
+        }
+        clear_start = offset;
+        have_open_clear = true;
+      }
+      previous = offset;
+    }
+
+    // Close the final section, extending to the end of the payload.
+    if (payload_len > clear_start) {
+      FramePartition p;
+      p.offset = static_cast<long>(clear_start);
+      p.len = static_cast<long>(payload_len - clear_start);
+      p.encrypted = !have_open_clear;
+      partitions.push_back(p);
+    }
+  }
+
+  if (info != NULL) {
+    info->frame_pos = frame.pos;
+    info->frame_len = frame.len;
+    info->encrypted = encrypted;
+    info->partitioned = partitioned;
+    info->iv_offset = iv_offset;
+    info->iv_len = iv_len;
+    info->partition_table_offset = partition_table_offset;
+    info->partition_table_len = partition_table_len;
+    info->partition_count = partition_count;
+    memcpy(info->iv, iv, sizeof(iv));
+    info->payload_offset = frame.pos + payload_start;
+    info->payload_len = payload_len;
+    info->partitions.swap(partitions);
   }
 
   return 0;

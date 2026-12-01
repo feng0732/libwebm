@@ -104,7 +104,9 @@ void WalkCues(const mkvparser::Segment& segment,
   }
 }
 
-void ParseCluster(const mkvparser::Cluster& cluster) {
+void ParseCluster(const mkvparser::Cluster& cluster,
+                  const mkvparser::Tracks* tracks,
+                  mkvparser::IMkvReader* reader) {
   const mkvparser::BlockEntry* block_entry;
   long status = cluster.GetFirst(block_entry);
   if (status != 0) {
@@ -115,6 +117,21 @@ void ParseCluster(const mkvparser::Cluster& cluster) {
     const mkvparser::Block* const block = block_entry->GetBlock();
     if (block == nullptr) {
       return;
+    }
+
+    // Exercise the encrypted-frame partition parser for every frame of every
+    // block, regardless of whether the track declares encryption.
+    if (tracks != nullptr) {
+      const mkvparser::Track* const track =
+          tracks->GetTrackByNumber(block->GetTrackNumber());
+      if (track != nullptr) {
+        const int frame_count = block->GetFrameCount();
+        for (int i = 0; i < frame_count; ++i) {
+          mkvparser::Block::EncryptedFrameInfo info;
+          static_cast<void>(block->ParsePartitions(reader, *track,
+                                                   block->GetFrame(i), &info));
+        }
+      }
     }
 
     status = cluster.GetNext(block_entry, block_entry);
@@ -149,9 +166,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   ParseCues(*segment);
   WalkCues(*segment, GetBlockEntryFromCues, segment->GetCues());
 
+  const mkvparser::Tracks* const tracks = segment->GetTracks();
   const mkvparser::Cluster* cluster = segment->GetFirst();
   while (cluster != nullptr && !cluster->EOS()) {
-    ParseCluster(*cluster);
+    ParseCluster(*cluster, tracks, &reader);
     WalkCues(*segment, GetBlockEntryFromCluster, cluster);
     cluster = segment->GetNext(cluster);
   }
