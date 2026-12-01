@@ -1196,6 +1196,59 @@ TEST_F(MuxerTest, EstimateDuration) {
       CompareFiles(GetTestFilePath("estimate_duration.webm"), filename_));
 }
 
+// The estimated file duration must be the endpoint derived from the frames
+// that were actually written, regardless of the timestamp origin. Recording
+// from the middle of a live stream yields a non-zero first timestamp; that
+// must not stretch the duration by the size of the origin.
+TEST_F(MuxerTest, EstimateDurationNonZeroStartTimestamp) {
+  EXPECT_TRUE(SegmentInit(false, false, false));
+  segment_.set_estimate_file_duration(true);
+  AddVideoTrack();
+  const uint64_t kOrigin = 100 * kMs;
+  const uint64_t kTimestamps[] = {0, 2, 4, 6, 8, 9};
+  for (const uint64_t timestamp : kTimestamps) {
+    EXPECT_TRUE(segment_.AddFrame(dummy_data_, kFrameLength, kVideoTrackNumber,
+                                  kOrigin + timestamp * kMs, false));
+  }
+  segment_.Finalize();
+
+  // 6 frames spanning 9ms starting at 100ms: one more frame lands at 109.8ms.
+  // SegmentInfo's duration is in timecode scale (1ms by default).
+  EXPECT_DOUBLE_EQ(110.8, segment_.GetSegmentInfo()->duration());
+
+  CloseWriter();
+}
+
+// Audio frames held back until the next video keyframe are queued rather than
+// written immediately. Their counted timestamps must reflect the frames that
+// are actually written so that they contribute to the duration estimate with
+// the same meaning as directly-written frames.
+TEST_F(MuxerTest, EstimateDurationQueuedAudio) {
+  EXPECT_TRUE(SegmentInit(false, false, false));
+  segment_.set_estimate_file_duration(true);
+  AddVideoTrack();
+  AddAudioTrack();
+
+  // A live recording that started 1s into the stream.
+  const uint64_t kOrigin = 1000 * kMs;
+  EXPECT_TRUE(segment_.AddFrame(dummy_data_, kFrameLength, kVideoTrackNumber,
+                                kOrigin, true));
+  const uint64_t kAudioTimestamps[] = {0, 10, 20, 30, 40, 50, 60};
+  for (const uint64_t timestamp : kAudioTimestamps) {
+    EXPECT_TRUE(segment_.AddFrame(dummy_data_, kFrameLength, kAudioTrackNumber,
+                                  kOrigin + timestamp * kMs, false));
+  }
+  EXPECT_TRUE(segment_.AddFrame(dummy_data_, kFrameLength, kVideoTrackNumber,
+                                kOrigin + 20 * kMs, false));
+  segment_.Finalize();
+
+  // Audio: 7 frames at 1000..1060ms, so the next one lands at 1070ms.
+  // Video: 2 frames at 1000ms and 1020ms, so it ends at 1040ms.
+  EXPECT_DOUBLE_EQ(1070, segment_.GetSegmentInfo()->duration());
+
+  CloseWriter();
+}
+
 TEST_F(MuxerTest, SetPixelWidthPixelHeight) {
   EXPECT_TRUE(SegmentInit(false, false, false));
   AddVideoTrack();

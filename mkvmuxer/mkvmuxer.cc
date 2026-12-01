@@ -3298,6 +3298,8 @@ bool Segment::Init(IMkvWriter* ptr_writer) {
   writer_header_ = ptr_writer;
   memset(&track_frames_written_, 0,
          sizeof(track_frames_written_[0]) * kMaxTrackNumber);
+  memset(&first_track_timestamp_, 0,
+         sizeof(first_track_timestamp_[0]) * kMaxTrackNumber);
   memset(&last_track_timestamp_, 0,
          sizeof(last_track_timestamp_[0]) * kMaxTrackNumber);
   return segment_info_.Init();
@@ -3374,9 +3376,14 @@ bool Segment::Finalize() {
           if (track_frames_written_[i] < 2)
             continue;
 
-          // Estimate the duration for the last block of a Track.
+          // Estimate the duration for the last block of a Track from the
+          // average distance between the frames that were actually written.
+          // Using the delta from the first frame keeps the estimate independent
+          // of the timestamp origin, which is non-zero for files recorded from
+          // the middle of a live stream.
           const double nano_per_frame =
-              static_cast<double>(last_track_timestamp_[i]) /
+              static_cast<double>(last_track_timestamp_[i] -
+                                  first_track_timestamp_[i]) /
               (track_frames_written_[i] - 1);
           const double track_duration =
               (last_track_timestamp_[i] + nano_per_frame) /
@@ -3658,7 +3665,9 @@ bool Segment::AddGenericFrame(const Frame* frame) {
       delete new_frame;
       return false;
     }
-    track_frames_written_[frame->track_number() - 1]++;
+    // The frame is only queued here. Its timestamp is accounted for once it is
+    // actually written to a cluster by WriteFramesAll()/
+    // WriteFramesLessThan().
     return true;
   }
 
@@ -3703,10 +3712,8 @@ bool Segment::AddGenericFrame(const Frame* frame) {
     }
   }
 
-  last_timestamp_ = frame->timestamp();
-  last_track_timestamp_[frame->track_number() - 1] = frame->timestamp();
+  TrackFrameAdded(frame->track_number(), frame->timestamp());
   last_block_duration_ = frame->duration();
-  track_frames_written_[frame->track_number() - 1]++;
 
   if (frame_created)
     delete frame;
@@ -4189,6 +4196,19 @@ bool Segment::QueueFrame(Frame* frame) {
   return true;
 }
 
+void Segment::TrackFrameAdded(uint64_t track_number, uint64_t timestamp) {
+  if (track_number == 0 || track_number > kMaxTrackNumber)
+    return;
+
+  const uint64_t index = track_number - 1;
+  if (track_frames_written_[index] == 0)
+    first_track_timestamp_[index] = timestamp;
+  last_track_timestamp_[index] = timestamp;
+  if (timestamp > last_timestamp_)
+    last_timestamp_ = timestamp;
+  ++track_frames_written_[index];
+}
+
 int Segment::WriteFramesAll() {
   if (frames_ == NULL)
     return 0;
@@ -4223,10 +4243,7 @@ int Segment::WriteFramesAll() {
       }
     }
 
-    if (frame->timestamp() > last_timestamp_) {
-      last_timestamp_ = frame->timestamp();
-      last_track_timestamp_[frame->track_number() - 1] = frame->timestamp();
-    }
+    TrackFrameAdded(frame->track_number(), frame->timestamp());
 
     delete frame;
     frame = NULL;
@@ -4278,11 +4295,7 @@ bool Segment::WriteFramesLessThan(uint64_t timestamp) {
       }
 
       ++shift_left;
-      if (frame_prev->timestamp() > last_timestamp_) {
-        last_timestamp_ = frame_prev->timestamp();
-        last_track_timestamp_[frame_prev->track_number() - 1] =
-            frame_prev->timestamp();
-      }
+      TrackFrameAdded(frame_prev->track_number(), frame_prev->timestamp());
 
       delete frame_prev;
     }

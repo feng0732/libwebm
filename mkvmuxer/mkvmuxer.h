@@ -1757,6 +1757,10 @@ class Segment {
   // Adds the frame to our frame array.
   bool QueueFrame(Frame* frame);
 
+  // Updates the per-track accounting once |frame| has actually been written
+  // into a cluster. |timestamp| is in nanoseconds.
+  void TrackFrameAdded(uint64_t track_number, uint64_t timestamp);
+
   // Output all frames that are queued. Returns -1 on error, otherwise
   // it returns the number of frames written.
   int WriteFramesAll();
@@ -1886,7 +1890,10 @@ class Segment {
   // Last timestamp in nanoseconds added to a cluster.
   uint64_t last_timestamp_;
 
-  // Last timestamp in nanoseconds by track number added to a cluster.
+  // First timestamp in nanoseconds by track number written to a cluster.
+  uint64_t first_track_timestamp_[kMaxTrackNumber];
+
+  // Last timestamp in nanoseconds by track number written to a cluster.
   uint64_t last_track_timestamp_[kMaxTrackNumber];
 
   // Number of frames written per track.
