@@ -2681,7 +2681,7 @@ bool Cluster::Finalize(bool set_last_frame_duration, uint64_t duration) {
       // Set the duration if it's the last frame for the track.
       if (set_last_frame_duration &&
           stored_frames_[frame->track_number()].size() == 1 &&
-          !frame->duration_set()) {
+          !frame->duration_set() && duration > frame->timestamp()) {
         frame->set_duration(duration - frame->timestamp());
         if (!frame->is_key() && !frame->reference_block_timestamp_set()) {
           frame->set_reference_block_timestamp(
@@ -3175,6 +3175,7 @@ Segment::Segment()
       frames_capacity_(0),
       frames_size_(0),
       has_video_(false),
+      audio_wait_limit_(0),
       header_written_(false),
       last_block_duration_(0),
       last_timestamp_(0),
@@ -3620,8 +3621,10 @@ bool Segment::AddGenericFrame(const Frame* frame) {
   if (!CheckHeaderInfo())
     return false;
 
+  const uint64_t frame_timestamp = frame->timestamp();
+
   // Check for non-monotonically increasing timestamps.
-  if (frame->timestamp() < last_timestamp_)
+  if (frame_timestamp < last_timestamp_)
     return false;
 
   // Check if the track number is valid.
@@ -3659,6 +3662,12 @@ bool Segment::AddGenericFrame(const Frame* frame) {
       return false;
     }
     track_frames_written_[frame->track_number() - 1]++;
+
+    // Bound how long the audio may wait for video. Frames that reached the
+    // configured limit are written out with their original timestamps so a
+    // stalled video source cannot make the audio back up without end.
+    if (!EnforceAudioWaitLimit(frame_timestamp))
+      return false;
     return true;
   }
 
@@ -3961,6 +3970,25 @@ int Segment::TestFrame(uint64_t track_number, uint64_t frame_timestamp_ns,
 }
 
 bool Segment::MakeNewCluster(uint64_t frame_timestamp_ns) {
+  if (!WriteFramesLessThan(frame_timestamp_ns))
+    return false;
+
+  const uint64_t timecode_scale = segment_info_.timecode_scale();
+  uint64_t cluster_timecode = frame_timestamp_ns / timecode_scale;
+
+  if (frames_size_ > 0) {
+    const Frame* const f = frames_[0];  // earliest queued frame
+    const uint64_t tc = f->timestamp() / timecode_scale;
+
+    if (tc < cluster_timecode)
+      cluster_timecode = tc;
+  }
+
+  return MakeNewClusterAtTimecode(cluster_timecode, frame_timestamp_ns);
+}
+
+bool Segment::MakeNewClusterAtTimecode(uint64_t cluster_timecode,
+                                       uint64_t close_out_timestamp_ns) {
   const int32_t new_size = cluster_list_size_ + 1;
 
   if (new_size > cluster_list_capacity_) {
@@ -3982,14 +4010,11 @@ bool Segment::MakeNewCluster(uint64_t frame_timestamp_ns) {
     cluster_list_capacity_ = new_capacity;
   }
 
-  if (!WriteFramesLessThan(frame_timestamp_ns))
-    return false;
-
   if (cluster_list_size_ > 0) {
     // Update old cluster's size
     Cluster* const old_cluster = cluster_list_[cluster_list_size_ - 1];
 
-    if (!old_cluster || !old_cluster->Finalize(true, frame_timestamp_ns))
+    if (!old_cluster || !old_cluster->Finalize(true, close_out_timestamp_ns))
       return false;
   }
 
@@ -4004,20 +4029,6 @@ bool Segment::MakeNewCluster(uint64_t frame_timestamp_ns) {
       return false;
     if (!chunk_writer_cluster_->Open(chunk_name_))
       return false;
-  }
-
-  const uint64_t timecode_scale = segment_info_.timecode_scale();
-  const uint64_t frame_timecode = frame_timestamp_ns / timecode_scale;
-
-  uint64_t cluster_timecode = frame_timecode;
-
-  if (frames_size_ > 0) {
-    const Frame* const f = frames_[0];  // earliest queued frame
-    const uint64_t ns = f->timestamp();
-    const uint64_t tc = ns / timecode_scale;
-
-    if (tc < cluster_timecode)
-      cluster_timecode = tc;
   }
 
   Cluster*& cluster = cluster_list_[cluster_list_size_];
@@ -4301,6 +4312,121 @@ bool Segment::WriteFramesLessThan(uint64_t timestamp) {
   }
 
   return true;
+}
+
+bool Segment::WriteEarliestQueuedFrame() {
+  if (frames_size_ <= 0 || !frames_ || cluster_list_size_ < 1)
+    return false;
+
+  Cluster* const cluster = cluster_list_[cluster_list_size_ - 1];
+  if (!cluster)
+    return false;
+
+  Frame* const frame = frames_[0];
+
+  const int32_t new_frames_size = frames_size_ - 1;
+  for (int32_t i = 0; i < new_frames_size; ++i) {
+    frames_[i] = frames_[i + 1];
+  }
+  frames_size_ = new_frames_size;
+
+  // TODO(jzern/vigneshv): using Segment::AddGenericFrame here would limit the
+  // places where |doc_type_version_| needs to be updated.
+  if (frame->discard_padding() != 0)
+    doc_type_version_ = 4;
+  if (!cluster->AddFrame(frame)) {
+    delete frame;
+    return true;
+  }
+
+  if (new_cuepoint_ && cues_track_ == frame->track_number()) {
+    // Only add a cue point at the start of a cluster if the frame is a
+    // keyframe.
+    if (frame->is_key() && !AddCuePoint(frame->timestamp(), cues_track_)) {
+      delete frame;
+      return true;
+    } else {
+      new_cuepoint_ = false;
+    }
+  }
+
+  if (frame->timestamp() > last_timestamp_) {
+    last_timestamp_ = frame->timestamp();
+    last_track_timestamp_[frame->track_number() - 1] = frame->timestamp();
+  }
+
+  delete frame;
+  return true;
+}
+
+bool Segment::WriteQueuedFramesUpTo(uint64_t timestamp) {
+  while (frames_size_ > 0 && frames_[0]->timestamp() <= timestamp) {
+    const Frame* const frame = frames_[0];
+
+    // A frame that cannot be written must not force a new Cluster: that would
+    // leave an empty Cluster behind, which would make the segment impossible to
+    // finalize. Drop it so the queue keeps draining.
+    if (!frame->IsValid()) {
+      delete frame;
+      const int32_t new_frames_size = frames_size_ - 1;
+      for (int32_t i = 0; i < new_frames_size; ++i) {
+        frames_[i] = frames_[i + 1];
+      }
+      frames_size_ = new_frames_size;
+      continue;
+    }
+
+    const uint64_t timecode_scale = segment_info_.timecode_scale();
+    const uint64_t frame_timecode = frame->timestamp() / timecode_scale;
+
+    if (cluster_list_size_ < 1) {
+      // No Cluster exists yet (for example audio was queued before the first
+      // video frame). Create one so the frame can be written now.
+      if (!MakeNewClusterAtTimecode(frame_timecode, frame->timestamp()))
+        return false;
+    } else {
+      const Cluster* const cluster = cluster_list_[cluster_list_size_ - 1];
+      if (!cluster)
+        return false;
+
+      const uint64_t cluster_timecode = cluster->timecode();
+      if (frame_timecode >= cluster_timecode &&
+          frame_timecode - cluster_timecode > kMaxBlockTimecode) {
+        // The block's Cluster-relative timecode would not fit in the current
+        // Cluster. Start a new Cluster at the frame's timecode so the block
+        // stays representable and readable.
+        if (!MakeNewClusterAtTimecode(frame_timecode, frame->timestamp()))
+          return false;
+      }
+    }
+
+    if (!WriteEarliestQueuedFrame())
+      return false;
+  }
+
+  return true;
+}
+
+bool Segment::EnforceAudioWaitLimit(uint64_t timestamp) {
+  // Only bound waiting once the stream is under way (a Cluster, and thus a
+  // video block, has been written). Before the first video frame the
+  // historical behavior of holding audio back for the first key frame is kept,
+  // which also avoids writing audio ahead of a first video frame that may still
+  // arrive with an earlier timestamp.
+  if (audio_wait_limit_ == 0 || frames_size_ <= 0 || cluster_list_size_ < 1)
+    return true;
+
+  const Frame* const earliest_queued = frames_[0];
+  if (!earliest_queued || timestamp < earliest_queued->timestamp())
+    return true;
+
+  // A queued frame has waited |timestamp - frame timestamp| of media time.
+  // Write out every frame that has reached the configured limit, keeping its
+  // original timestamp so its time assignment is unchanged.
+  if (timestamp - earliest_queued->timestamp() < audio_wait_limit_)
+    return true;
+
+  return WriteQueuedFramesUpTo(timestamp - audio_wait_limit_);
 }
 
 bool Segment::DocTypeIsWebm() const {

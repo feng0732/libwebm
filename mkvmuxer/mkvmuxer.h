@@ -1699,6 +1699,36 @@ class Segment {
   // Toggles whether to write the Cluster Timecode using exactly 8 bytes.
   void UseFixedSizeClusterTimecode(bool fixed_size_cluster_timecode);
 
+  // Sets the maximum amount of media time, in nanoseconds, that a queued frame
+  // is allowed to wait for video before it is written out.
+  //
+  // When the segment contains video, audio frames are normally held back until
+  // a video frame (usually a key frame) arrives so that the audio that shares
+  // the key frame's timecode is muxed into the same Cluster. If the video
+  // source stalls (for example a camera that pauses output), that hold back
+  // would delay audio indefinitely. When |wait_limit| is greater than zero, a
+  // queued frame whose timestamp is at least |wait_limit| nanoseconds behind
+  // the newest timestamp passed to the segment is written out immediately,
+  // with its original timestamp, to keep a live stream playable. The limit
+  // takes effect once the stream is under way; audio queued before the first
+  // video frame is still held for the initial key frame.
+  //
+  // The limit is expressed in the same media timeline as the timestamps given
+  // to AddFrame(), so it is independent of wall clock time and of the segment's
+  // TimecodeScale. Frames written because of the limit keep their original
+  // timestamps: when video resumes, its frames are written with their own
+  // timestamps and cluster/key frame organization continues as usual. New
+  // Clusters are created as needed to keep every block's Cluster-relative
+  // timecode valid, so the resulting file remains readable by standard
+  // players, and Cue points are still only created for key frames.
+  //
+  // A value of zero (the default) disables the limit and preserves the
+  // historical interleaving behavior.
+  void set_audio_wait_limit(uint64_t wait_limit) {
+    audio_wait_limit_ = wait_limit;
+  }
+  uint64_t audio_wait_limit() const { return audio_wait_limit_; }
+
   // Sets if the muxer will output files in chunks or not. |chunking| is a
   // flag telling whether or not to turn on chunking. |filename| is the base
   // filename for the chunk files. The header chunk file will be named
@@ -1766,6 +1796,27 @@ class Segment {
   // queued.
   bool WriteFramesLessThan(uint64_t timestamp);
 
+  // Writes queued frames whose timestamp is at or before |timestamp|, creating
+  // new Clusters as required so that every written block has a valid
+  // Cluster-relative timecode. The queued frames are written in queue order
+  // (earliest first) and keep their original timestamps. Used to bound how long
+  // a frame may wait for video when |audio_wait_limit_| is set. Returns false
+  // on error.
+  bool WriteQueuedFramesUpTo(uint64_t timestamp);
+
+  // Writes the earliest queued frame (|frames_[0]|) into the most recent
+  // Cluster and removes it from the queue, updating Cue point, timestamp and
+  // document version bookkeeping the same way WriteFramesAll() does. Returns
+  // false on error.
+  bool WriteEarliestQueuedFrame();
+
+  // Bound the time queued frames may wait for video. When |audio_wait_limit_|
+  // is set and the earliest queued frame has waited at least that much media
+  // time relative to |timestamp|, the frames that reached the limit are
+  // written out. |timestamp| is the timestamp of the frame being added and is
+  // part of the media timeline (nanoseconds). Returns false on error.
+  bool EnforceAudioWaitLimit(uint64_t timestamp);
+
   // Outputs the segment header, Segment Information element, SeekHead element,
   // and Tracks element to |writer_|.
   bool WriteSegmentHeader();
@@ -1783,6 +1834,14 @@ class Segment {
   // Create a new cluster, using the earlier of the first enqueued
   // frame, or the indicated time. Returns true on success.
   bool MakeNewCluster(uint64_t timestamp_ns);
+
+  // Create a new cluster whose Cluster Timecode is |cluster_timecode| (in
+  // timecode units), finalizing the current cluster with
+  // |close_out_timestamp_ns| as its end time. Does not write or consult queued
+  // frames, so it may also be used when the source audio and video timestamps
+  // are interleaved independently of the queue. Returns true on success.
+  bool MakeNewClusterAtTimecode(uint64_t cluster_timecode,
+                                uint64_t close_out_timestamp_ns);
 
   // Checks whether a new cluster needs to be created, and if so
   // creates a new cluster. Returns false if creation of a new cluster
@@ -1876,6 +1935,11 @@ class Segment {
 
   // Flag telling if a video track has been added to the segment.
   bool has_video_;
+
+  // Maximum media time, in nanoseconds, that a queued frame may wait for
+  // video before it is written out anyway. Zero (the default) disables the
+  // limit and retains the historical interleaving behavior.
+  uint64_t audio_wait_limit_;
 
   // Flag telling if the segment's header has been written.
   bool header_written_;

@@ -45,6 +45,8 @@ Main options:
   -cues_on_audio_track <int>  >0 outputs cues on audio track
   -max_cluster_duration <double> in seconds
   -max_cluster_size <int>     in bytes
+  -audio_wait_limit <double>  in seconds: max media time audio may wait for video
+                              (0 disables, default)
   -switch_tracks <int>        >0 switches tracks in output
   -audio_track_number <int>   >0 Changes the audio track number
   -video_track_number <int>   >0 Changes the video track number
@@ -211,6 +213,7 @@ int main(int argc, char* argv[]) {
   bool cues_on_audio_track = false;
   uint64_t max_cluster_duration = 0;
   uint64_t max_cluster_size = 0;
+  uint64_t audio_wait_limit = 0;
   bool switch_tracks = false;
   int audio_track_number = 0;  // 0 tells muxer to decide.
   int video_track_number = 0;  // 0 tells muxer to decide.
@@ -274,6 +277,9 @@ int main(int argc, char* argv[]) {
       max_cluster_duration = static_cast<uint64_t>(seconds * 1000000000.0);
     } else if (!strcmp("-max_cluster_size", argv[i]) && i < argc_check) {
       max_cluster_size = strtol(argv[++i], &end, 10);
+    } else if (!strcmp("-audio_wait_limit", argv[i]) && i < argc_check) {
+      const double seconds = strtod(argv[++i], &end);
+      audio_wait_limit = static_cast<uint64_t>(seconds * 1000000000.0);
     } else if (!strcmp("-switch_tracks", argv[i]) && i < argc_check) {
       switch_tracks = strtol(argv[++i], &end, 10) == 0 ? false : true;
     } else if (!strcmp("-audio_track_number", argv[i]) && i < argc_check) {
@@ -418,6 +424,8 @@ int main(int argc, char* argv[]) {
     muxer_segment.set_max_cluster_duration(max_cluster_duration);
   if (max_cluster_size > 0)
     muxer_segment.set_max_cluster_size(max_cluster_size);
+  if (audio_wait_limit > 0)
+    muxer_segment.set_audio_wait_limit(audio_wait_limit);
   muxer_segment.OutputCues(output_cues);
 
   // Set SegmentInfo element attributes

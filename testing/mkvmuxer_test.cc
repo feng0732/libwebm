@@ -17,6 +17,7 @@
 #include <new>
 #include <ostream>
 #include <string>
+#include <vector>
 
 #include "gtest/gtest.h"
 
@@ -67,9 +68,103 @@ class FailingWriter : public mkvmuxer::IMkvWriter {
   mkvmuxer::uint32 fail_min_len_ = 0;
 };
 
+// Writer that keeps a copy of everything written so the output of a muxer that
+// has not been finalized can be inspected without touching the file system.
+class MemoryWriter : public mkvmuxer::IMkvWriter {
+ public:
+  mkvmuxer::int32 Write(const void* buf, mkvmuxer::uint32 len) override {
+    if (len == 0)
+      return 0;
+    if (!buf)
+      return -1;
+
+    const mkvmuxer::int64 end = pos_ + len;
+    if (end > static_cast<mkvmuxer::int64>(buffer_.size()))
+      buffer_.resize(static_cast<size_t>(end));
+    memcpy(&buffer_[static_cast<size_t>(pos_)], buf, len);
+    pos_ = end;
+    return 0;
+  }
+  mkvmuxer::int64 Position() const override { return pos_; }
+  mkvmuxer::int32 Position(mkvmuxer::int64 position) override {
+    if (position < 0)
+      return -1;
+    if (position > static_cast<mkvmuxer::int64>(buffer_.size()))
+      buffer_.resize(static_cast<size_t>(position));
+    pos_ = position;
+    return 0;
+  }
+  bool Seekable() const override { return true; }
+  void ElementStartNotify(mkvmuxer::uint64, mkvmuxer::int64) override {}
+
+  // Number of bytes written so far.
+  size_t size() const { return buffer_.size(); }
+
+  // Dumps the bytes written so far to |file|. Returns true on success.
+  bool WriteToFile(const std::string& file) const {
+    libwebm::FilePtr fp = libwebm::FilePtr(std::fopen(file.c_str(), "wb"),
+                                           libwebm::FILEDeleter());
+    if (!fp.get())
+      return false;
+    if (!buffer_.empty() &&
+        std::fwrite(&buffer_[0], 1, buffer_.size(), fp.get()) != buffer_.size())
+      return false;
+    return true;
+  }
+
+ private:
+  mkvmuxer::int64 pos_ = 0;
+  std::vector<unsigned char> buffer_;
+};
+
 constexpr uint64_t kMs = 1000000ULL;  // 1 ms in ns (default timecode_scale).
 constexpr uint64_t kAudioFrameLen = 100;  // > all EBML metadata writes.
 constexpr uint64_t kVideoFrameLen = 8;
+
+// One block as read back from a muxed file.
+struct RecordedBlock {
+  uint64_t track = 0;
+  int64_t time_ns = 0;
+  int64_t cluster_time_ns = 0;
+  bool key = false;
+};
+
+// Parses |file| and appends every block, in file order, to |blocks|. Returns
+// false when the file cannot be opened or any block cannot be walked.
+bool ReadBlocks(const std::string& file, std::vector<RecordedBlock>* blocks) {
+  if (!blocks)
+    return false;
+
+  MkvParser parser;
+  if (!ParseMkvFileReleaseParser(file, &parser))
+    return false;
+
+  for (const mkvparser::Cluster* cluster = parser.segment->GetFirst();
+       cluster != nullptr && !cluster->EOS();
+       cluster = parser.segment->GetNext(cluster)) {
+    const mkvparser::BlockEntry* entry = nullptr;
+    if (cluster->GetFirst(entry) < 0)
+      return false;
+
+    while (entry != nullptr && !entry->EOS()) {
+      const mkvparser::Block* const block = entry->GetBlock();
+      if (!block)
+        return false;
+
+      RecordedBlock recorded;
+      recorded.track = static_cast<uint64_t>(block->GetTrackNumber());
+      recorded.time_ns = block->GetTime(cluster);
+      recorded.cluster_time_ns = cluster->GetTime();
+      recorded.key = block->IsKey();
+      blocks->push_back(recorded);
+
+      if (cluster->GetNext(entry, entry) < 0)
+        return false;
+    }
+  }
+
+  return true;
+}
 
 // Test case from crbug.com/504660052.
 TEST(MkvmuxerUafTest, WriteFramesLessThanDanglingSlot_UseAfterFreeRead) {
@@ -1232,6 +1327,249 @@ TEST_F(MuxerTest, LongTagString) {
   CloseWriter();
 
   EXPECT_TRUE(CompareFiles(GetTestFilePath("long_tag_string.webm"), filename_));
+}
+
+// The default (unset) audio wait limit must not change interleaving: with video
+// present but stalled, the audio is held back until video resumes, exactly as
+// before the feature existed.
+TEST_F(MuxerTest, AudioWaitLimitDisabledHoldsAudioUntilVideo) {
+  EXPECT_TRUE(SegmentInit(false, false, false));
+  AddVideoTrack();
+  AddAudioTrack();
+  EXPECT_EQ(0u, segment_.audio_wait_limit());
+
+  ASSERT_TRUE(
+      segment_.AddFrame(dummy_data_, kFrameLength, kVideoTrackNumber, 0, true));
+  for (uint64_t t = 10 * kMs; t <= 500 * kMs; t += 10 * kMs) {
+    ASSERT_TRUE(segment_.AddFrame(dummy_data_, kFrameLength, kAudioTrackNumber,
+                                  t, true));
+  }
+  // No video frame for half a second: nothing may have been written yet beyond
+  // the first cluster's held back audio.
+  ASSERT_TRUE(segment_.AddFrame(dummy_data_, kFrameLength, kVideoTrackNumber,
+                                500 * kMs, true));
+  segment_.Finalize();
+  CloseWriter();
+
+  std::vector<RecordedBlock> blocks;
+  ASSERT_TRUE(ReadBlocks(filename_, &blocks));
+
+  // All audio is present and in order, and none of it precedes the video frame
+  // that eventually released the queue.
+  uint64_t audio_count = 0;
+  for (const RecordedBlock& block : blocks) {
+    if (block.track == static_cast<uint64_t>(kAudioTrackNumber)) {
+      ++audio_count;
+      EXPECT_EQ(static_cast<int64_t>(10 * kMs * audio_count), block.time_ns);
+    }
+  }
+  EXPECT_EQ(50u, audio_count);
+}
+
+// With the audio wait limit enabled, audio is written out while video is
+// stalled instead of being held forever.
+TEST_F(MuxerTest, AudioWaitLimitFlushesWhileVideoStalled) {
+  MemoryWriter writer;
+  Segment segment;
+  ASSERT_TRUE(segment.Init(&writer));
+  const uint64_t vtrack = segment.AddVideoTrack(kWidth, kHeight, 1);
+  const uint64_t atrack = segment.AddAudioTrack(kSampleRate, kChannels, 2);
+  ASSERT_NE(vtrack, 0u);
+  ASSERT_NE(atrack, 0u);
+
+  const uint64_t kWaitLimit = 100 * kMs;
+  segment.set_audio_wait_limit(kWaitLimit);
+  EXPECT_EQ(kWaitLimit, segment.audio_wait_limit());
+
+  ASSERT_TRUE(segment.AddFrame(dummy_data_, kFrameLength, vtrack, 0, true));
+
+  // Deliver audio at 10ms intervals with no video in between. Once the newest
+  // timestamp is more than |kWaitLimit| ahead of it, each frame must be on its
+  // way to the writer rather than waiting for a video frame that never comes.
+  uint64_t expected_bytes = 0;
+  for (uint64_t t = 10 * kMs; t <= 1000 * kMs; t += 10 * kMs) {
+    ASSERT_TRUE(segment.AddFrame(dummy_data_, kFrameLength, atrack, t, true));
+    if (t > kWaitLimit) {
+      EXPECT_GT(writer.size(), expected_bytes)
+          << "Audio at " << t << "ns was not flushed while video was stalled";
+      expected_bytes = writer.size();
+    }
+  }
+
+  // The stalled output is still valid media: the standard parser can read it,
+  // and every audio block that reached the limit is present.
+  ASSERT_TRUE(writer.WriteToFile(filename_));
+  CloseWriter();
+  std::vector<RecordedBlock> blocks;
+  ASSERT_TRUE(ReadBlocks(filename_, &blocks));
+
+  uint64_t audio_count = 0;
+  for (const RecordedBlock& block : blocks) {
+    if (block.track == atrack) {
+      ++audio_count;
+      // Nothing older than the limit may still be pending in the queue; every
+      // written block is at or before the newest timestamp minus the limit.
+      EXPECT_LE(block.time_ns, static_cast<int64_t>(1000 * kMs - kWaitLimit));
+    }
+  }
+  EXPECT_EQ(90u, audio_count);
+}
+
+// Frames written because of the wait limit keep their original timestamps and
+// queued (older) timestamps, so the output stays monotonic and the resumed
+// video keeps its own time assignment.
+TEST_F(MuxerTest, AudioWaitLimitPreservesMediaTimestamps) {
+  EXPECT_TRUE(SegmentInit(/*output_cues=*/true,
+                          /*accurate_cluster_duration=*/true,
+                          /*fixed_size_cluster_timecode=*/false));
+  AddVideoTrack();
+  AddAudioTrack();
+  const uint64_t kWaitLimit = 100 * kMs;
+  segment_.set_audio_wait_limit(kWaitLimit);
+
+  ASSERT_TRUE(
+      segment_.AddFrame(dummy_data_, kFrameLength, kVideoTrackNumber, 0, true));
+  for (uint64_t t = 10 * kMs; t <= 600 * kMs; t += 10 * kMs) {
+    ASSERT_TRUE(segment_.AddFrame(dummy_data_, kFrameLength, kAudioTrackNumber,
+                                  t, true));
+  }
+  // Video resumes at 620ms with a key frame. Its time assignment must be kept.
+  ASSERT_TRUE(segment_.AddFrame(dummy_data_, kFrameLength, kVideoTrackNumber,
+                                620 * kMs, true));
+  // A second key frame to guarantee a new video cluster (and a cue).
+  ASSERT_TRUE(segment_.AddFrame(dummy_data_, kFrameLength, kVideoTrackNumber,
+                                700 * kMs, true));
+  ASSERT_TRUE(segment_.Finalize());
+  CloseWriter();
+
+  std::vector<RecordedBlock> blocks;
+  ASSERT_TRUE(ReadBlocks(filename_, &blocks));
+
+  int64_t previous_audio = -1;
+  bool saw_resumed_video = false;
+  uint64_t audio_count = 0;
+  for (const RecordedBlock& block : blocks) {
+    // Audio is a single monotonic track, so its timestamps never move backward.
+    if (block.track == static_cast<uint64_t>(kAudioTrackNumber)) {
+      EXPECT_GT(block.time_ns, previous_audio);
+      previous_audio = block.time_ns;
+      ++audio_count;
+    }
+    if (block.track == static_cast<uint64_t>(kVideoTrackNumber) &&
+        block.time_ns == static_cast<int64_t>(620 * kMs)) {
+      saw_resumed_video = true;
+      EXPECT_TRUE(block.key);
+    }
+  }
+  EXPECT_EQ(60u, audio_count);
+  EXPECT_EQ(static_cast<int64_t>(600 * kMs), previous_audio);
+  EXPECT_TRUE(saw_resumed_video) << "Resumed video lost its original timestamp";
+
+  MkvParser parser;
+  ASSERT_TRUE(ParseMkvFileReleaseParser(filename_, &parser));
+  EXPECT_TRUE(ValidateCues(parser.segment, parser.reader));
+}
+
+// Enabling the limit must not reorder a normal, continuously delivered stream:
+// audio and video are written in timestamp order and at their original times.
+TEST_F(MuxerTest, AudioWaitLimitDoesNotReorderContinuousStream) {
+  EXPECT_TRUE(SegmentInit(false, false, false));
+  AddVideoTrack();
+  AddAudioTrack();
+  segment_.set_audio_wait_limit(100 * kMs);
+
+  ASSERT_TRUE(
+      segment_.AddFrame(dummy_data_, kFrameLength, kVideoTrackNumber, 0, true));
+  for (uint64_t t = 10 * kMs; t <= 1000 * kMs; t += 10 * kMs) {
+    ASSERT_TRUE(segment_.AddFrame(dummy_data_, kFrameLength, kAudioTrackNumber,
+                                  t, true));
+    if (t % (100 * kMs) == 0) {
+      // Video frame every 100ms, always a key frame.
+      ASSERT_TRUE(segment_.AddFrame(dummy_data_, kFrameLength,
+                                    kVideoTrackNumber, t, true));
+    }
+  }
+  ASSERT_TRUE(segment_.Finalize());
+  CloseWriter();
+
+  std::vector<RecordedBlock> blocks;
+  ASSERT_TRUE(ReadBlocks(filename_, &blocks));
+
+  // Per-track timestamps are strictly increasing and match what was fed in.
+  int64_t last_video = -1;
+  int64_t last_audio = -1;
+  uint64_t video_count = 0;
+  uint64_t audio_count = 0;
+  for (const RecordedBlock& block : blocks) {
+    if (block.track == static_cast<uint64_t>(kVideoTrackNumber)) {
+      EXPECT_GT(block.time_ns, last_video);
+      last_video = block.time_ns;
+      ++video_count;
+    } else {
+      EXPECT_GT(block.time_ns, last_audio);
+      last_audio = block.time_ns;
+      ++audio_count;
+    }
+  }
+  EXPECT_EQ(11u, video_count);  // 0ms plus one every 100ms through 1000ms.
+  EXPECT_EQ(100u, audio_count);
+  EXPECT_EQ(static_cast<int64_t>(1000 * kMs), last_video);
+  EXPECT_EQ(static_cast<int64_t>(1000 * kMs), last_audio);
+}
+
+// When video stalls for longer than a Cluster's 16-bit block timecode range,
+// the flushed audio must be organized into additional Clusters so the blocks
+// stay readable, while every audio timestamp is preserved.
+TEST_F(MuxerTest, AudioWaitLimitLongStallKeepsBlocksReadable) {
+  EXPECT_TRUE(SegmentInit(/*output_cues=*/true,
+                          /*accurate_cluster_duration=*/false,
+                          /*fixed_size_cluster_timecode=*/false));
+  AddVideoTrack();
+  AddAudioTrack();
+  const uint64_t kWaitLimit = 100 * kMs;
+  segment_.set_audio_wait_limit(kWaitLimit);
+
+  ASSERT_TRUE(
+      segment_.AddFrame(dummy_data_, kFrameLength, kVideoTrackNumber, 0, true));
+
+  // 40 seconds of audio at 100ms intervals. The gap from the initial video
+  // frame is larger than the ~32.8s a single 16-bit Cluster-relative block
+  // timecode can express, so the muxer must open additional Clusters.
+  const uint64_t kLastAudio = 40000 * kMs;  // 40 seconds.
+  for (uint64_t t = 10 * kMs; t <= kLastAudio; t += 100 * kMs) {
+    ASSERT_TRUE(segment_.AddFrame(dummy_data_, kFrameLength, kAudioTrackNumber,
+                                  t, true));
+  }
+  // Video resumes well after the stall.
+  ASSERT_TRUE(segment_.AddFrame(dummy_data_, kFrameLength, kVideoTrackNumber,
+                                kLastAudio + 100 * kMs, true));
+  ASSERT_TRUE(segment_.Finalize());
+  CloseWriter();
+
+  std::vector<RecordedBlock> blocks;
+  ASSERT_TRUE(ReadBlocks(filename_, &blocks));
+
+  int64_t previous_audio = -1;
+  int64_t previous_cluster = -1;
+  uint64_t audio_count = 0;
+  int64_t last_audio = -1;
+  for (const RecordedBlock& block : blocks) {
+    EXPECT_GE(block.cluster_time_ns, previous_cluster);
+    if (block.cluster_time_ns != previous_cluster)
+      previous_cluster = block.cluster_time_ns;
+    if (block.track == static_cast<uint64_t>(kAudioTrackNumber)) {
+      EXPECT_GT(block.time_ns, previous_audio);
+      previous_audio = block.time_ns;
+      last_audio = block.time_ns;
+      ++audio_count;
+    }
+  }
+  EXPECT_EQ(400u, audio_count);
+  EXPECT_EQ(static_cast<int64_t>(39910 * kMs), last_audio);
+
+  MkvParser parser;
+  ASSERT_TRUE(ParseMkvFileReleaseParser(filename_, &parser));
+  EXPECT_TRUE(ValidateCues(parser.segment, parser.reader));
 }
 
 }  // namespace test
