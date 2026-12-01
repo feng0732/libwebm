@@ -1,0 +1,159 @@
+########################################################################################################
+# /srv/fb2/feng0732/0311-libwebm-9-29885d32/testing/testdata/test_stereo_left_right.webm
+# SegmentInfo Duration = 2080000000 ns (2.080 s); stats duration used = 2.080 s
+# Matroska video blocks=26  superframe blocks=2 at blocks [2, 14]
+# VP9 subframes(AddFrame calls)=28  hidden(show_frame=0/altref)=2  displayed(show_frame=1)=26  superframe indices=2
+# timestamp span of subframes: 0.000000s .. 2.000000s (span 2.000 s)
+# compressed bytes: sum(subframe sizes)=10928  sum(Block::Frame lengths)=10940  superframe-index trailer bytes excluded from stats=12
+
+== Luma sample-rate window (CURRENT webm_info path: every subframe, block timestamp) ==
+  max_luma_size_ = 552960 samples  (parser/GetMaxLumaSampleRate reports 552960)
+  peak reached at T=1.120000s; window retained 15 entries:
+    rec  t(ms)  WxH      samples   kind
+      2   160.0 256x144       36864  HIDDEN altref (block 2, sub 0/2)
+      3   160.0 256x144       36864  displayed (block 2, sub 1/2)
+      4   240.0 256x144       36864  displayed (block 3, sub 0/1)
+      5   320.0 256x144       36864  displayed (block 4, sub 0/1)
+      6   400.0 256x144       36864  displayed (block 5, sub 0/1)
+      7   480.0 256x144       36864  displayed (block 6, sub 0/1)
+      8   560.0 256x144       36864  displayed (block 7, sub 0/1)
+      9   640.0 256x144       36864  displayed (block 8, sub 0/1)
+     10   720.0 256x144       36864  displayed (block 9, sub 0/1)
+     11   800.0 256x144       36864  displayed (block 10, sub 0/1)
+     12   880.0 256x144       36864  displayed (block 11, sub 0/1)
+     13   960.0 256x144       36864  displayed (block 12, sub 0/1)
+     14  1040.0 256x144       36864  displayed (block 13, sub 0/1)
+     15  1120.0 256x144       36864  HIDDEN altref (block 14, sub 0/2)
+     16  1120.0 256x144       36864  displayed (block 14, sub 1/2)
+  window time relationship: oldest=0.160000s newest=1.120000s span=0.960000 s; eviction cutoff at peak T-999999999 = 0.120000s (entries with t < cutoff evicted)
+
+== Alternative: displayed subframes only (exclude 2 hidden ARFs) ==
+  peak = 479232 samples = 13.00 x picture size; peak at 0.960000s; entries=13
+== Alternative: block-level (one entry per Block, as the unit-test walker calls AddFrame) ==
+  peak = 479232 samples = 13.00 x picture size; peak at 0.960000s; entries=13
+
+== Whole-stream averages (pic size 36864) ==
+  all subframes luma samples total = 1032192 over duration 2.080s -> 496,246 samples/s
+  displayed only luma total        = 958464 over duration 2.080s -> 460,800 samples/s
+  timestamp span 2.000s: all -> 516,096 samples/s; displayed -> 479,232
+
+== CPB window (CURRENT: queue of last 4 AddFrame subframes, count-based) ==
+  max_cpb_size_ = 5977 bytes -> 47.816 kbits (tool reports 47.816)
+  winning 4-subframe window:
+    rec  15 t= 1120.0ms sub_len= 4080 altref=1 block=14 sub=0
+    rec  16 t= 1120.0ms sub_len=  512 altref=0 block=14 sub=1
+    rec  17 t= 1200.0ms sub_len=  691 altref=0 block=15 sub=0
+    rec  18 t= 1280.0ms sub_len=  694 altref=0 block=16 sub=0
+  display-only 4-frame CPB proxy = 22.200 kbits
+
+== Average bitrate / compression ratio ==
+  total_compressed_size_ (sum sub_len) = 10928 B
+  ABR current = 10928/2.080/125 = 42.0308 kbps (tool reports 42.030769)
+  ABR if Block::Frame lengths used (incl. index trailers) = 42.0769 kbps
+  uncompressed bits: displayed-only numerator (current code) = 11,501,568 (26 frames YUV420 8-bit)
+  uncompressed bits: all subframes numerator              = 12,386,304 (28 frames)
+  CR current (U_displayed / C_all*8) = 131.5608 (tool 131.560761)
+  CR all-frames (U_all / C_all*8)     = 141.6808
+
+== Altref distance ==
+  production subframe sequence: min distance=12 at 1.120000s (tool mad=12)
+  block-level sequence (unit-test path): min distance=11 at 1.120000s (test expects 11 for stereo / 9 for bbb)
+
+== Reference-frame accumulator ==
+  max popcount(OR refresh_frame_flags since key) = 3 (acc=0b00000111, tool mrf=3)
+
+== GetLevel() replica (production numbers) ==
+  -> level enum 10 (ok (gate row idx=0, mad_req=4, cr_req=2)); tool GetLevel=10
+  mlsr  =   552,960.000  tightest row idx= 0 level=10 limit=829,440 (x1.015 grace)
+  mlps  =    36,864.000  tightest row idx= 0 level=10 limit=36,864
+  mlpb  =       256.000  tightest row idx= 0 level=10 limit=512
+  abr   =        42.031  tightest row idx= 0 level=10 limit=200
+  cpb   =        47.816  tightest row idx= 0 level=10 limit=400
+  tiles =         1.000  tightest row idx= 0 level=10 limit=1
+  mrf   =         3.000  tightest row idx= 0 level=10 limit=8
+  cr=131.56 tightest row level=None (table col); mad=12 tightest row level=62
+########################################################################################################
+# /srv/fb2/feng0732/0311-libwebm-9-29885d32/testing/testdata/bbb_480p_vp9_opus_1second.webm
+# SegmentInfo Duration = 1008000000 ns (1.008 s); stats duration used = 1.008 s
+# Matroska video blocks=24  superframe blocks=2 at blocks [1, 11]
+# VP9 subframes(AddFrame calls)=26  hidden(show_frame=0/altref)=2  displayed(show_frame=1)=24  superframe indices=2
+# timestamp span of subframes: 0.007000s .. 0.965000s (span 0.958 s)
+# compressed bytes: sum(subframe sizes)=10092  sum(Block::Frame lengths)=10104  superframe-index trailer bytes excluded from stats=12
+
+== Luma sample-rate window (CURRENT webm_info path: every subframe, block timestamp) ==
+  max_luma_size_ = 10657920 samples  (parser/GetMaxLumaSampleRate reports 10657920)
+  peak reached at T=0.965000s; window retained 26 entries:
+    rec  t(ms)  WxH      samples   kind
+      0     7.0 854x480      409920  displayed (block 0, sub 0/1)
+      1    49.0 854x480      409920  HIDDEN altref (block 1, sub 0/2)
+      2    49.0 854x480      409920  displayed (block 1, sub 1/2)
+      3    90.0 854x480      409920  displayed (block 2, sub 0/1)
+      4   132.0 854x480      409920  displayed (block 3, sub 0/1)
+      5   174.0 854x480      409920  displayed (block 4, sub 0/1)
+      6   215.0 854x480      409920  displayed (block 5, sub 0/1)
+      7   257.0 854x480      409920  displayed (block 6, sub 0/1)
+      8   299.0 854x480      409920  displayed (block 7, sub 0/1)
+      9   340.0 854x480      409920  displayed (block 8, sub 0/1)
+     10   382.0 854x480      409920  displayed (block 9, sub 0/1)
+     11   424.0 854x480      409920  displayed (block 10, sub 0/1)
+     12   465.0 854x480      409920  HIDDEN altref (block 11, sub 0/2)
+     13   465.0 854x480      409920  displayed (block 11, sub 1/2)
+     14   507.0 854x480      409920  displayed (block 12, sub 0/1)
+     15   549.0 854x480      409920  displayed (block 13, sub 0/1)
+     16   590.0 854x480      409920  displayed (block 14, sub 0/1)
+     17   632.0 854x480      409920  displayed (block 15, sub 0/1)
+     18   674.0 854x480      409920  displayed (block 16, sub 0/1)
+     19   715.0 854x480      409920  displayed (block 17, sub 0/1)
+     20   757.0 854x480      409920  displayed (block 18, sub 0/1)
+     21   799.0 854x480      409920  displayed (block 19, sub 0/1)
+     22   840.0 854x480      409920  displayed (block 20, sub 0/1)
+     23   882.0 854x480      409920  displayed (block 21, sub 0/1)
+     24   924.0 854x480      409920  displayed (block 22, sub 0/1)
+     25   965.0 854x480      409920  displayed (block 23, sub 0/1)
+  window time relationship: oldest=0.007000s newest=0.965000s span=0.958000 s; eviction cutoff at peak T-999999999 = -0.035000s (entries with t < cutoff evicted)
+
+== Alternative: displayed subframes only (exclude 2 hidden ARFs) ==
+  peak = 9838080 samples = 24.00 x picture size; peak at 0.965000s; entries=24
+== Alternative: block-level (one entry per Block, as the unit-test walker calls AddFrame) ==
+  peak = 9838080 samples = 24.00 x picture size; peak at 0.965000s; entries=24
+
+== Whole-stream averages (pic size 409920) ==
+  all subframes luma samples total = 10657920 over duration 1.008s -> 10,573,333 samples/s
+  displayed only luma total        = 9838080 over duration 1.008s -> 9,760,000 samples/s
+  timestamp span 0.958s: all -> 11,125,177 samples/s; displayed -> 10,269,395
+
+== CPB window (CURRENT: queue of last 4 AddFrame subframes, count-based) ==
+  max_cpb_size_ = 4166 bytes -> 33.328 kbits (tool reports 33.328)
+  winning 4-subframe window:
+    rec  12 t=  465.0ms sub_len= 3519 altref=1 block=11 sub=0
+    rec  13 t=  465.0ms sub_len=  177 altref=0 block=11 sub=1
+    rec  14 t=  507.0ms sub_len=  205 altref=0 block=12 sub=0
+    rec  15 t=  549.0ms sub_len=  265 altref=0 block=13 sub=0
+  display-only 4-frame CPB proxy = 14.048 kbits
+
+== Average bitrate / compression ratio ==
+  total_compressed_size_ (sum sub_len) = 10092 B
+  ABR current = 10092/1.008/125 = 80.0952 kbps (tool reports 80.095238)
+  ABR if Block::Frame lengths used (incl. index trailers) = 80.1905 kbps
+  uncompressed bits: displayed-only numerator (current code) = 118,056,960 (24 frames YUV420 8-bit)
+  uncompressed bits: all subframes numerator              = 127,895,040 (26 frames)
+  CR current (U_displayed / C_all*8) = 1462.2592 (tool 1462.259215)
+  CR all-frames (U_all / C_all*8)     = 1584.1141
+
+== Altref distance ==
+  production subframe sequence: min distance=10 at 0.465000s (tool mad=10)
+  block-level sequence (unit-test path): min distance=9 at 0.465000s (test expects 11 for stereo / 9 for bbb)
+
+== Reference-frame accumulator ==
+  max popcount(OR refresh_frame_flags since key) = 3 (acc=0b00000111, tool mrf=3)
+
+== GetLevel() replica (production numbers) ==
+  -> level enum 30 (ok (gate row idx=4, mad_req=4, cr_req=4)); tool GetLevel=30
+  mlsr  =10,657,920.000  tightest row idx= 4 level=30 limit=20,736,000 (x1.015 grace)
+  mlps  =   409,920.000  tightest row idx= 4 level=30 limit=552,960
+  mlpb  =       854.000  tightest row idx= 2 level=20 limit=960
+  abr   =        80.095  tightest row idx= 0 level=10 limit=200
+  cpb   =        33.328  tightest row idx= 0 level=10 limit=400
+  tiles =         2.000  tightest row idx= 2 level=20 limit=2
+  mrf   =         3.000  tightest row idx= 0 level=10 limit=8
+  cr=1462.26 tightest row level=None (table col); mad=10 tightest row level=51

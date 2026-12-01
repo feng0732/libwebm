@@ -1,0 +1,84 @@
+Segment:
+  Block: type:A frame:I secs:    0
+  Block: type:V frame:I secs:0.007 key:1 v:0 altref:0 errm:0 rt:1 ct:2 fpm:1 cs:0
+  Block: type:A frame:I secs:0.021
+  Block: type:A frame:I secs:0.041
+  Block: type:V frame:P secs:0.049 packed [0]: { key:0 v:0 altref:1 errm:0 rt:1 ct:2 fpm:1 size: 750 } packed [1]: { key:0 v:0 altref:0 errm:0 rt:1 ct:2 fpm:1 size: 32 }
+  Block: type:A frame:I secs:0.061
+  Block: type:A frame:I secs:0.081
+  Block: type:V frame:P secs: 0.09 key:0 v:0 altref:0 errm:0 rt:1 ct:2 fpm:1
+  Block: type:A frame:I secs:0.101
+  Block: type:A frame:I secs:0.121
+  Block: type:V frame:P secs:0.132 key:0 v:0 altref:0 errm:0 rt:1 ct:2 fpm:1
+  Block: type:A frame:I secs:0.141
+  Block: type:A frame:I secs:0.161
+  Block: type:V frame:P secs:0.174 key:0 v:0 altref:0 errm:0 rt:1 ct:2 fpm:1
+  Block: type:A frame:I secs:0.181
+  Block: type:A frame:I secs:0.201
+  Block: type:V frame:P secs:0.215 key:0 v:0 altref:0 errm:0 rt:1 ct:2 fpm:1
+  Block: type:A frame:I secs:0.221
+  Block: type:A frame:I secs:0.241
+  Block: type:V frame:P secs:0.257 key:0 v:0 altref:0 errm:0 rt:1 ct:2 fpm:1
+  Block: type:A frame:I secs:0.261
+  Block: type:A frame:I secs:0.281
+  Block: type:V frame:P secs:0.299 key:0 v:0 altref:0 errm:0 rt:1 ct:2 fpm:1
+  Block: type:A frame:I secs:0.301
+  Block: type:A frame:I secs:0.321
+  Block: type:V frame:P secs: 0.34 key:0 v:0 altref:0 errm:0 rt:1 ct:2 fpm:1
+  Block: type:A frame:I secs:0.341
+  Block: type:A frame:I secs:0.361
+  Block: type:A frame:I secs:0.381
+  Block: type:V frame:P secs:0.382 key:0 v:0 altref:0 errm:0 rt:1 ct:2 fpm:1
+  Block: type:A frame:I secs:0.401
+  Block: type:A frame:I secs:0.421
+  Block: type:V frame:P secs:0.424 key:0 v:0 altref:0 errm:0 rt:1 ct:2 fpm:1
+  Block: type:A frame:I secs:0.441
+  Block: type:A frame:I secs:0.461
+  Block: type:V frame:P secs:0.465 packed [0]: { key:0 v:0 altref:1 errm:0 rt:1 ct:2 fpm:1 size: 3519 } packed [1]: { key:0 v:0 altref:0 errm:0 rt:1 ct:2 fpm:1 size: 177 }
+  Block: type:A frame:I secs:0.481
+  Block: type:A frame:I secs:0.501
+  Block: type:V frame:P secs:0.507 key:0 v:0 altref:0 errm:0 rt:1 ct:2 fpm:1
+  Block: type:A frame:I secs:0.521
+  Block: type:A frame:I secs:0.541
+  Block: type:V frame:P secs:0.549 key:0 v:0 altref:0 errm:0 rt:1 ct:2 fpm:1
+  Block: type:A frame:I secs:0.561
+  Block: type:A frame:I secs:0.581
+  Block: type:V frame:P secs: 0.59 key:0 v:0 altref:0 errm:0 rt:1 ct:2 fpm:1
+  Block: type:A frame:I secs:0.601
+  Block: type:A frame:I secs:0.621
+  Block: type:V frame:P secs:0.632 key:0 v:0 altref:0 errm:0 rt:1 ct:2 fpm:1
+  Block: type:A frame:I secs:0.641
+  Block: type:A frame:I secs:0.661
+  Block: type:V frame:P secs:0.674 key:0 v:0 altref:0 errm:0 rt:1 ct:2 fpm:1
+  Block: type:A frame:I secs:0.681
+  Block: type:A frame:I secs:0.701
+  Block: type:V frame:P secs:0.715 key:0 v:0 altref:0 errm:0 rt:1 ct:2 fpm:1
+  Block: type:A frame:I secs:0.721
+  Block: type:A frame:I secs:0.741
+  Block: type:V frame:P secs:0.757 key:0 v:0 altref:0 errm:0 rt:1 ct:2 fpm:1
+  Block: type:A frame:I secs:0.761
+  Block: type:A frame:I secs:0.781
+  Block: type:V frame:P secs:0.799 key:0 v:0 altref:0 errm:0 rt:1 ct:2 fpm:1
+  Block: type:A frame:I secs:0.801
+  Block: type:A frame:I secs:0.821
+  Block: type:V frame:P secs: 0.84 key:0 v:0 altref:0 errm:0 rt:1 ct:2 fpm:1
+  Block: type:A frame:I secs:0.841
+  Block: type:A frame:I secs:0.861
+  Block: type:A frame:I secs:0.881
+  Block: type:V frame:P secs:0.882 key:0 v:0 altref:0 errm:0 rt:1 ct:2 fpm:1
+  Block: type:A frame:I secs:0.901
+  Block: type:A frame:I secs:0.921
+  Block: type:V frame:P secs:0.924 key:0 v:0 altref:0 errm:0 rt:1 ct:2 fpm:1
+  Block: type:A frame:I secs:0.941
+  Block: type:A frame:I secs:0.961
+  Block: type:V frame:P secs:0.965 key:0 v:0 altref:0 errm:0 rt:1 ct:2 fpm:1
+  Block: type:A frame:I secs:0.981
+  BlockGroup:
+    Block: type:A frame:I secs:1.001
+    DiscardPadding:   13500000
+
+Actual fps:25.7937  Displayed fps:23.8095
+Minimum Altref Distance:10  at:0.465 seconds
+Maximum Window:0-0.965 seconds  Window fps:26
+VP9 Level:30
+mlsr:10657920 mlps:409920 mlpb:854 abr:80.0952 mcs:33.328 cr:1462.26 mct:2 mad:10 mrf:3

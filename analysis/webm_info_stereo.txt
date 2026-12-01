@@ -1,0 +1,33 @@
+Segment:
+  Block: type:V frame:I secs:    0 key:1 v:0 altref:0 errm:0 rt:1 ct:1 fpm:0 cs:0
+  Block: type:V frame:I secs: 0.08 key:1 v:0 altref:0 errm:0 rt:1 ct:1 fpm:0 cs:0
+  Block: type:V frame:P secs: 0.16 packed [0]: { key:0 v:0 altref:1 errm:0 rt:1 ct:1 fpm:0 size: 1108 } packed [1]: { key:0 v:0 altref:0 errm:0 rt:1 ct:1 fpm:0 size: 21 }
+  Block: type:V frame:P secs: 0.24 key:0 v:0 altref:0 errm:0 rt:1 ct:1 fpm:0
+  Block: type:V frame:P secs: 0.32 key:0 v:0 altref:0 errm:0 rt:1 ct:1 fpm:0
+  Block: type:V frame:P secs:  0.4 key:0 v:0 altref:0 errm:0 rt:1 ct:1 fpm:0
+  Block: type:V frame:P secs: 0.48 key:0 v:0 altref:0 errm:0 rt:1 ct:1 fpm:0
+  Block: type:V frame:P secs: 0.56 key:0 v:0 altref:0 errm:0 rt:1 ct:1 fpm:0
+  Block: type:V frame:P secs: 0.64 key:0 v:0 altref:0 errm:0 rt:1 ct:1 fpm:0
+  Block: type:V frame:P secs: 0.72 key:0 v:0 altref:0 errm:0 rt:1 ct:1 fpm:0
+  Block: type:V frame:P secs:  0.8 key:0 v:0 altref:0 errm:0 rt:1 ct:1 fpm:0
+  Block: type:V frame:P secs: 0.88 key:0 v:0 altref:0 errm:0 rt:1 ct:1 fpm:0
+  Block: type:V frame:P secs: 0.96 key:0 v:0 altref:0 errm:0 rt:1 ct:1 fpm:0
+  Block: type:V frame:P secs: 1.04 key:0 v:0 altref:0 errm:0 rt:1 ct:1 fpm:0
+  Block: type:V frame:P secs: 1.12 packed [0]: { key:0 v:0 altref:1 errm:0 rt:1 ct:1 fpm:0 size: 4080 } packed [1]: { key:0 v:0 altref:0 errm:0 rt:1 ct:1 fpm:0 size: 512 }
+  Block: type:V frame:P secs:  1.2 key:0 v:0 altref:0 errm:0 rt:1 ct:1 fpm:0
+  Block: type:V frame:P secs: 1.28 key:0 v:0 altref:0 errm:0 rt:1 ct:1 fpm:0
+  Block: type:V frame:P secs: 1.36 key:0 v:0 altref:0 errm:0 rt:1 ct:1 fpm:0
+  Block: type:V frame:P secs: 1.44 key:0 v:0 altref:0 errm:0 rt:1 ct:1 fpm:0
+  Block: type:V frame:P secs: 1.52 key:0 v:0 altref:0 errm:0 rt:1 ct:1 fpm:0
+  Block: type:V frame:P secs:  1.6 key:0 v:0 altref:0 errm:0 rt:1 ct:1 fpm:0
+  Block: type:V frame:P secs: 1.68 key:0 v:0 altref:0 errm:0 rt:1 ct:1 fpm:0
+  Block: type:V frame:P secs: 1.76 key:0 v:0 altref:0 errm:0 rt:1 ct:1 fpm:0
+  Block: type:V frame:P secs: 1.84 key:0 v:0 altref:0 errm:0 rt:1 ct:1 fpm:0
+  Block: type:V frame:P secs: 1.92 key:0 v:0 altref:0 errm:0 rt:1 ct:1 fpm:0
+  Block: type:V frame:P secs:    2 key:0 v:0 altref:0 errm:0 rt:1 ct:1 fpm:0
+
+Actual fps:13.4615  Displayed fps:12.5
+Minimum Altref Distance:12  at:1.12 seconds
+Maximum Window:0.12-1.12 seconds  Window fps:15
+VP9 Level:10
+mlsr:552960 mlps:36864 mlpb:256 abr:42.0308 mcs:47.816 cr:131.561 mct:1 mad:12 mrf:3

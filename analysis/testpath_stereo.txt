@@ -1,0 +1,28 @@
+block= 0 t_ms=    0.0 frame.len=   41 data.size=   41 data_len(passed)=   41 parser.frame_size=   41 altref=0 w=256 h=144 key=1 refresh=0x00
+block= 1 t_ms=   80.0 frame.len=   40 data.size=   41 data_len(passed)=   41 parser.frame_size=   41 altref=0 w=256 h=144 key=1 refresh=0x00
+block= 2 t_ms=  160.0 frame.len= 1135 data.size= 1135 data_len(passed)= 1135 parser.frame_size= 1135 altref=1 w=256 h=144 key=0 refresh=0x04
+block= 3 t_ms=  240.0 frame.len=   18 data.size= 1135 data_len(passed)= 1135 parser.frame_size= 1135 altref=0 w=256 h=144 key=0 refresh=0x01
+block= 4 t_ms=  320.0 frame.len=   18 data.size= 1135 data_len(passed)= 1135 parser.frame_size= 1135 altref=0 w=256 h=144 key=0 refresh=0x01
+block= 5 t_ms=  400.0 frame.len=   17 data.size= 1135 data_len(passed)= 1135 parser.frame_size= 1135 altref=0 w=256 h=144 key=0 refresh=0x01
+block= 6 t_ms=  480.0 frame.len=   17 data.size= 1135 data_len(passed)= 1135 parser.frame_size= 1135 altref=0 w=256 h=144 key=0 refresh=0x01
+block= 7 t_ms=  560.0 frame.len=   16 data.size= 1135 data_len(passed)= 1135 parser.frame_size= 1135 altref=0 w=256 h=144 key=0 refresh=0x01
+block= 8 t_ms=  640.0 frame.len=   17 data.size= 1135 data_len(passed)= 1135 parser.frame_size= 1135 altref=0 w=256 h=144 key=0 refresh=0x01
+block= 9 t_ms=  720.0 frame.len=   16 data.size= 1135 data_len(passed)= 1135 parser.frame_size= 1135 altref=0 w=256 h=144 key=0 refresh=0x01
+block=10 t_ms=  800.0 frame.len=   16 data.size= 1135 data_len(passed)= 1135 parser.frame_size= 1135 altref=0 w=256 h=144 key=0 refresh=0x01
+block=11 t_ms=  880.0 frame.len=   16 data.size= 1135 data_len(passed)= 1135 parser.frame_size= 1135 altref=0 w=256 h=144 key=0 refresh=0x01
+block=12 t_ms=  960.0 frame.len=  207 data.size= 1135 data_len(passed)= 1135 parser.frame_size= 1135 altref=0 w=256 h=144 key=0 refresh=0x01
+block=13 t_ms= 1040.0 frame.len=   67 data.size= 1135 data_len(passed)= 1135 parser.frame_size= 1135 altref=0 w=256 h=144 key=0 refresh=0x04
+block=14 t_ms= 1120.0 frame.len= 4598 data.size= 4598 data_len(passed)= 4598 parser.frame_size= 4598 altref=1 w=256 h=144 key=0 refresh=0x02
+block=15 t_ms= 1200.0 frame.len=  691 data.size= 4598 data_len(passed)= 4598 parser.frame_size= 4598 altref=0 w=256 h=144 key=0 refresh=0x01
+block=16 t_ms= 1280.0 frame.len=  694 data.size= 4598 data_len(passed)= 4598 parser.frame_size= 4598 altref=0 w=256 h=144 key=0 refresh=0x01
+block=17 t_ms= 1360.0 frame.len=  750 data.size= 4598 data_len(passed)= 4598 parser.frame_size= 4598 altref=0 w=256 h=144 key=0 refresh=0x01
+block=18 t_ms= 1440.0 frame.len=  640 data.size= 4598 data_len(passed)= 4598 parser.frame_size= 4598 altref=0 w=256 h=144 key=0 refresh=0x01
+block=19 t_ms= 1520.0 frame.len=  346 data.size= 4598 data_len(passed)= 4598 parser.frame_size= 4598 altref=0 w=256 h=144 key=0 refresh=0x01
+block=20 t_ms= 1600.0 frame.len=  554 data.size= 4598 data_len(passed)= 4598 parser.frame_size= 4598 altref=0 w=256 h=144 key=0 refresh=0x01
+block=21 t_ms= 1680.0 frame.len=  472 data.size= 4598 data_len(passed)= 4598 parser.frame_size= 4598 altref=0 w=256 h=144 key=0 refresh=0x01
+block=22 t_ms= 1760.0 frame.len=  328 data.size= 4598 data_len(passed)= 4598 parser.frame_size= 4598 altref=0 w=256 h=144 key=0 refresh=0x01
+block=23 t_ms= 1840.0 frame.len=  154 data.size= 4598 data_len(passed)= 4598 parser.frame_size= 4598 altref=0 w=256 h=144 key=0 refresh=0x01
+block=24 t_ms= 1920.0 frame.len=   52 data.size= 4598 data_len(passed)= 4598 parser.frame_size= 4598 altref=0 w=256 h=144 key=0 refresh=0x01
+block=25 t_ms= 2000.0 frame.len=   20 data.size= 4598 data_len(passed)= 4598 parser.frame_size= 4598 altref=0 w=256 h=144 key=0 refresh=0x02
+
+TEST-PATH STATS: level=11 mlsr=479232 mlps=36864 abr=264.032333 mcs=147.136000 cr=19.267458 mad=11 mrf=3

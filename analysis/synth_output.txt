@@ -1,0 +1,6 @@
+SCENARIO A shared-ts superframes (stereo-like) WxH=256x144 events=28 | level=10 mlsr=552960 (=15.00*P) mlps=36864 abr=12.50 mcs=10.5 cr=442.37 mad=12 mrf=3
+SCENARIO B same frames, ARFs decode-ahead ts WxH=256x144 events=28 | level=10 mlsr=552960 (=15.00*P) mlps=36864 abr=12.50 mcs=10.5 cr=442.50 mad=12 mrf=3
+SCENARIO C 8-subframe burst @990ms shared ts WxH=256x144 events=52 | level=11 mlsr=1105920 (=30.00*P) mlps=36864 abr=35.33 mcs=30.4 cr=309.12 mad=11 mrf=8
+SCENARIO D same 8 burst frames +1ms spread WxH=256x144 events=52 | level=11 mlsr=1105920 (=30.00*P) mlps=36864 abr=35.33 mcs=30.4 cr=309.12 mad=11 mrf=8
+SCENARIO E 25fps single frames (phase boundary) WxH=256x144 events=50 | level=0 mlsr=921600 (=25.00*P) mlps=36864 abr=7.07 mcs=2.4 cr=1563.80 mad=-1 mrf=1
+SCENARIO F plain 22.2fps 45ms grid (phase only) WxH=256x144 events=50 | level=0 mlsr=847872 (=23.00*P) mlps=36864 abr=6.29 mcs=2.4 cr=1563.80 mad=-1 mrf=1
