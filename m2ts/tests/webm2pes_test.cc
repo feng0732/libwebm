@@ -54,6 +54,11 @@ class Webm2PesTests : public ::testing::Test {
     return true;
   }
 
+  // Writes |frame| out as PES packets, parses them back, and verifies that the
+  // recovered frame matches the input byte for byte, including the PTS.
+  void RoundTripFrame(const libwebm::VideoFrame& frame,
+                      const std::string& pes_file_name);
+
   const std::string& pes_file_name() const { return temp_file_name_.name(); }
   libwebm::VpxPesParser* parser() { return &parser_; }
 
@@ -140,6 +145,36 @@ TEST_F(Webm2PesTests, CanMuxLargeBuffers) {
                            parsed_frame.buffer().data.get(), kBufferSize));
 }
 
+// Writes |frame| out as PES packets, then parses them back and verifies that
+// the recovered frame matches the input byte for byte, including PTS.
+void Webm2PesTests::RoundTripFrame(const libwebm::VideoFrame& frame,
+                                   const std::string& pes_file_name) {
+  libwebm::PacketDataBuffer pes_packet_buffer;
+  ASSERT_TRUE(libwebm::Webm2Pes::WritePesPacket(frame, &pes_packet_buffer));
+
+  libwebm::FilePtr pes_file(std::fopen(pes_file_name.c_str(), "wb"),
+                            libwebm::FILEDeleter());
+  ASSERT_EQ(pes_packet_buffer.size(),
+            fwrite(&pes_packet_buffer[0], 1, pes_packet_buffer.size(),
+                   pes_file.get()));
+  fclose(pes_file.get());
+  pes_file.release();
+
+  libwebm::VpxPesParser parser;
+  ASSERT_TRUE(parser.Open(pes_file_name));
+  libwebm::VpxPesParser::PesHeader header;
+  libwebm::VideoFrame parsed_frame;
+  ASSERT_TRUE(parser.ParseNextPacket(&header, &parsed_frame));
+  EXPECT_EQ(frame.nanosecond_pts(), parsed_frame.nanosecond_pts());
+  EXPECT_EQ(frame.buffer().length, parsed_frame.buffer().length);
+  EXPECT_EQ(
+      0, std::memcmp(frame.buffer().data.get(),
+                     parsed_frame.buffer().data.get(), frame.buffer().length));
+
+  // A single frame must be the entire contents of the PES stream.
+  EXPECT_EQ(0, parser.BytesAvailable());
+}
+
 TEST_F(Webm2PesTests, ParserConsumesAllInput) {
   CreateAndLoadTestInput();
   libwebm::VpxPesParser::PesHeader header;
@@ -148,6 +183,60 @@ TEST_F(Webm2PesTests, ParserConsumesAllInput) {
     EXPECT_TRUE(VerifyPacketStartCode(header));
   }
   EXPECT_EQ(0, parser()->BytesAvailable());
+}
+
+// Large frames are split across multiple PES packets. Payload bytes that
+// require start code escaping must survive the round trip: the transport bytes
+// inserted by escaping must not be treated as compressed payload, and they
+// must not cause the following fragments to be misaligned.
+TEST_F(Webm2PesTests, CanMuxFragmentedBuffersWithEscapedStartCodes) {
+  const std::size_t kBufferSize = 100 * 1024;
+  const std::int64_t kFakeTimestamp = libwebm::kNanosecondsPerSecond;
+  libwebm::VideoFrame fake_frame(kFakeTimestamp, libwebm::VideoFrame::kVP9);
+  ASSERT_TRUE(fake_frame.Init(kBufferSize));
+  std::memset(fake_frame.buffer().data.get(), 0x80, kBufferSize);
+
+  // Plant start code emulation sequences across the payload, including runs of
+  // three or more zeros (which the escaper also escapes) and sequences before
+  // and after the fragment boundary at |kMaxPayloadSize|.
+  const std::size_t kMaxPayloadSize = libwebm::Webm2Pes::kMaxPayloadSize;
+  for (std::size_t i = 7; i + 3 < kBufferSize; i += 997) {
+    fake_frame.buffer().data.get()[i + 0] = 0x00;
+    fake_frame.buffer().data.get()[i + 1] = 0x00;
+    fake_frame.buffer().data.get()[i + 2] = ((i / 997) % 2) ? 0x01 : 0x03;
+  }
+  const std::size_t kEscapedRuns[] = {
+      kMaxPayloadSize - 5,  // Ends right after the first fragment boundary.
+      kMaxPayloadSize + 10,  // Falls within the second fragment.
+      2 * kMaxPayloadSize - 4,
+  };
+  for (std::size_t offset : kEscapedRuns) {
+    fake_frame.buffer().data.get()[offset] = 0x00;
+    fake_frame.buffer().data.get()[offset + 1] = 0x00;
+    fake_frame.buffer().data.get()[offset + 2] = 0x00;
+    fake_frame.buffer().data.get()[offset + 3] = 0x01;
+  }
+
+  ASSERT_TRUE(fake_frame.SetBufferLength(kBufferSize));
+  RoundTripFrame(fake_frame, pes_file_name());
+}
+
+// An escaped payload that fits in a single (unfragmented) PES packet must also
+// round trip exactly.
+TEST_F(Webm2PesTests, CanMuxUnfragmentedBufferWithEscapedStartCodes) {
+  const std::size_t kBufferSize = 1024;
+  const std::int64_t kFakeTimestamp = libwebm::kNanosecondsPerSecond;
+  libwebm::VideoFrame fake_frame(kFakeTimestamp, libwebm::VideoFrame::kVP9);
+  ASSERT_TRUE(fake_frame.Init(kBufferSize));
+  std::memset(fake_frame.buffer().data.get(), 0x80, kBufferSize);
+  for (std::size_t i = 5; i + 3 < kBufferSize; i += 64) {
+    fake_frame.buffer().data.get()[i + 0] = 0x00;
+    fake_frame.buffer().data.get()[i + 1] = 0x00;
+    fake_frame.buffer().data.get()[i + 2] = 0x00;
+    fake_frame.buffer().data.get()[i + 3] = ((i / 64) % 2) ? 0x01 : 0x03;
+  }
+  ASSERT_TRUE(fake_frame.SetBufferLength(kBufferSize));
+  RoundTripFrame(fake_frame, pes_file_name());
 }
 
 }  // namespace

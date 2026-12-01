@@ -190,6 +190,7 @@ bool VpxPesParser::ParsePesOptionalHeader(PesOptionalHeader* header) {
   }
 
   read_pos_ += consumed;
+  last_opt_header_consumed_ = consumed;
   parse_state_ = kParseBcmvHeader;
 
   return true;
@@ -229,6 +230,7 @@ bool VpxPesParser::ParseBcmvHeader(BcmvHeader* header) {
 
   parse_state_ = kFindStartCode;
   read_pos_ += consumed;
+  last_bcmv_consumed_ = consumed;
 
   return true;
 }
@@ -253,20 +255,12 @@ bool VpxPesParser::FindStartCode(std::size_t origin,
   return false;
 }
 
-bool VpxPesParser::IsPayloadFragmented(const PesHeader& header) const {
-  return (header.packet_length != 0 &&
-          (header.packet_length - kPesOptionalHeaderSize) !=
-              header.bcmv_header.length);
-}
-
-bool VpxPesParser::AccumulateFragmentedPayload(std::size_t pes_packet_length,
-                                               std::size_t payload_length) {
-  const std::size_t first_fragment_length =
-      pes_packet_length - kPesOptionalHeaderSize - kBcmvHeaderSize;
-  for (std::size_t i = 0; i < first_fragment_length; ++i) {
-    payload_.push_back(pes_file_data_[read_pos_ + i]);
-  }
-  read_pos_ += first_fragment_length;
+bool VpxPesParser::AccumulateFragmentedPayload(std::size_t payload_length) {
+  // The first fragment has already been consumed by ParseNextPacket(). Each
+  // subsequent fragment begins with a PES header, a PES optional header (with
+  // the PTS omitted), and a run of raw payload bytes. The packet length field
+  // counts the bytes that follow it: the optional header and the raw payload
+  // bytes, including any start code emulation prevention bytes.
   parse_state_ = kFindStartCode;
 
   while (payload_.size() < payload_length) {
@@ -285,12 +279,14 @@ bool VpxPesParser::AccumulateFragmentedPayload(std::size_t pes_packet_length,
       return false;
     }
 
+    if (header.packet_length < last_opt_header_consumed_)
+      return false;
     const std::size_t fragment_length =
-        header.packet_length - kPesOptionalHeaderSize;
+        header.packet_length - last_opt_header_consumed_;
     std::size_t consumed = 0;
-    if (!RemoveStartCodeEmulationPreventionBytes(&pes_file_data_[read_pos_],
-                                                 fragment_length, &payload_,
-                                                 &consumed)) {
+    if (!RemoveStartCodeEmulationPreventionBytesInRange(
+            &pes_file_data_[read_pos_], fragment_length, &payload_,
+            &consumed)) {
       return false;
     }
     read_pos_ += consumed;
@@ -318,7 +314,11 @@ bool VpxPesParser::RemoveStartCodeEmulationPreventionBytes(
     const std::uint8_t byte = raw_data[i];
     if (byte == 0) {
       ++num_zeros;
-    } else if (byte == 0x3 && num_zeros == 2) {
+    } else if (byte == 0x3 && num_zeros >= 2) {
+      // CopyAndEscapeStartCodes() inserts a 0x03 before any 0x01 or 0x03
+      // following two or more consecutive 0x00 bytes, so removals must use
+      // the same condition. Using exactly two here would leave an inserted
+      // byte behind when the run of zeros is longer than two.
       skip = true;
       num_zeros = 0;
     } else {
@@ -331,6 +331,42 @@ bool VpxPesParser::RemoveStartCodeEmulationPreventionBytes(
     }
   }
   *bytes_consumed = i;
+  return true;
+}
+
+bool VpxPesParser::RemoveStartCodeEmulationPreventionBytesInRange(
+    const std::uint8_t* raw_data, std::size_t raw_byte_count,
+    PacketData* processed_data, std::size_t* bytes_consumed) const {
+  if (!processed_data || !bytes_consumed || raw_data == nullptr)
+    return false;
+
+  const std::uint8_t* const end_of_input =
+      &pes_file_data_[0] + pes_file_data_.size();
+  if (raw_data < &pes_file_data_[0] ||
+      raw_data + raw_byte_count > end_of_input) {
+    return false;
+  }
+
+  std::size_t num_zeros = 0;
+  for (std::size_t i = 0; i < raw_byte_count; ++i) {
+    bool skip = false;
+
+    const std::uint8_t byte = raw_data[i];
+    if (byte == 0) {
+      ++num_zeros;
+    } else if (byte == 0x3 && num_zeros >= 2) {
+      // See RemoveStartCodeEmulationPreventionBytes(): removals must match the
+      // two-or-more-zeros condition used when escaping.
+      skip = true;
+      num_zeros = 0;
+    } else {
+      num_zeros = 0;
+    }
+
+    if (skip == false)
+      processed_data->push_back(byte);
+  }
+  *bytes_consumed = raw_byte_count;
   return true;
 }
 
@@ -362,8 +398,11 @@ bool VpxPesParser::ParseNextPacket(PesHeader* header, VideoFrame* frame) {
   }
 
   // BCMV header length includes the length of the BCMVHeader itself. Adjust:
+  if (header->bcmv_header.length < BcmvHeader::size())
+    return false;
   const std::size_t payload_length =
       header->bcmv_header.length - BcmvHeader::size();
+  payload_.clear();
 
   // Make sure there's enough input data to read the entire frame.
   if (read_pos_ + payload_length > pes_file_data_.size()) {
@@ -376,18 +415,55 @@ bool VpxPesParser::ParseNextPacket(PesHeader* header, VideoFrame* frame) {
     return false;
   }
 
-  if (IsPayloadFragmented(*header)) {
-    if (!AccumulateFragmentedPayload(header->packet_length, payload_length)) {
-      fprintf(stderr, "VpxPesParser: Failed parsing fragmented payload!\n");
-      return false;
-    }
-  } else {
+  // The bytes in the first PES packet after the (escaped) optional and BCMV
+  // headers are raw payload bytes, including any start code emulation
+  // prevention bytes. Derive their number from the packet length field, which
+  // reports bytes following the length field: optional header + BCMV header +
+  // raw payload.
+  const bool has_packet_length = header->packet_length != 0;
+  if (!has_packet_length) {
+    // Unbounded packet length: consume the payload based on the BCMV header's
+    // declared frame length.
     std::size_t consumed = 0;
     if (!RemoveStartCodeEmulationPreventionBytes(
             &pes_file_data_[read_pos_], payload_length, &payload_, &consumed)) {
       return false;
     }
     read_pos_ += consumed;
+  } else {
+    if (header->packet_length <
+        last_opt_header_consumed_ + last_bcmv_consumed_) {
+      return false;
+    }
+    const std::size_t first_fragment_raw_length =
+        header->packet_length - last_opt_header_consumed_ - last_bcmv_consumed_;
+    std::size_t consumed = 0;
+    if (first_fragment_raw_length > pes_file_data_.size() - read_pos_ ||
+        !RemoveStartCodeEmulationPreventionBytesInRange(
+            &pes_file_data_[read_pos_], first_fragment_raw_length, &payload_,
+            &consumed)) {
+      return false;
+    }
+    read_pos_ += consumed;
+
+    if (payload_.size() > payload_length) {
+      fprintf(stderr, "VpxPesParser: Invalid packet payload length.\n");
+      return false;
+    }
+
+    // A fragmented frame is one where the first packet holds fewer payload
+    // bytes than the frame's declared payload length. The remaining fragments
+    // are accumulated below.
+    if (payload_.size() < payload_length) {
+      if (!AccumulateFragmentedPayload(payload_length)) {
+        fprintf(stderr, "VpxPesParser: Failed parsing fragmented payload!\n");
+        return false;
+      }
+      if (payload_.size() != payload_length) {
+        fprintf(stderr, "VpxPesParser: Invalid packet payload length.\n");
+        return false;
+      }
+    }
   }
 
   if (frame->buffer().capacity < payload_.size()) {

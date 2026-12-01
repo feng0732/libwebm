@@ -79,6 +79,13 @@ struct PesHeaderField {
 // Data is stored in buffers before being written to output files.
 typedef std::vector<std::uint8_t> PacketDataBuffer;
 
+// Returns the number of bytes CopyAndEscapeStartCodes() will write to its
+// output buffer when copying |raw_input_length| bytes from |raw_input|. The
+// returned value differs from |raw_input_length| only when input contains
+// 0x00 0x00 0x01 or 0x00 0x00 0x03 sequences.
+std::size_t EscapedStartCodeSize(const std::uint8_t* raw_input,
+                                 std::size_t raw_input_length);
+
 // Storage for PES Optional Header values. Fields written in order using sizes
 // specified.
 struct PesOptionalHeader {
@@ -160,6 +167,15 @@ struct BCMVHeader {
 
   static std::size_t size() { return 10; }
 
+  // Returns the number of bytes the header occupies after start code
+  // escaping. The 'B' 'C' 'M' 'V' identifier contains no zero bytes, so
+  // escaping can only occur within the 6 bytes that follow it. The big-endian
+  // length field can contain 0x00 0x00 0x01 or 0x00 0x00 0x03 (e.g. frame
+  // lengths between 64KB and 96KB), in which case the header occupies more than
+  // size() bytes. Exposing the escaped size keeps the PES packet length field's
+  // meaning consistent.
+  std::size_t escaped_size() const;
+
   // Write the BCMV Header into |buffer|. Caller responsible for ensuring
   // destination buffer is of size >= BCMVHeader::size().
   bool Write(PacketDataBuffer* buffer) const;
@@ -171,11 +187,15 @@ struct PesHeader {
       0x00, 0x00,
       0x01,  // 0x000001 is the PES packet start code prefix.
       0xE0};  // 0xE0 is the minimum video stream ID.
-  std::uint16_t packet_length = 0;  // Number of bytes _after_ this field.
+  // Number of bytes _after_ this field, i.e. the number of bytes written to
+  // the output stream between the packet length field and the end of the
+  // packet. This includes the (start code escaped) optional header, any BCMV
+  // header, and the (start code escaped) payload bytes--including the 0x03
+  // bytes inserted by start code escaping.
+  std::uint16_t packet_length = 0;
   PesOptionalHeader optional_header;
   std::size_t size() const {
-    return optional_header.size_in_bytes() +
-           6 /* start_code + packet_length */ + packet_length;
+    return 6 /* start_code + packet_length */ + packet_length;
   }
 
   // Writes out the header to |buffer|. Calls PesOptionalHeader::Write() to

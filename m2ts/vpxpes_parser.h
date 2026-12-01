@@ -135,16 +135,13 @@ class VpxPesParser {
   // Note: A start code is the byte sequence 0x00 0x00 0x01.
   bool FindStartCode(std::size_t origin, std::size_t* offset) const;
 
-  // Returns true when a PES packet containing a BCMV header contains only a
-  // portion of the frame payload length reported by the BCMV header.
-  bool IsPayloadFragmented(const PesHeader& header) const;
-
-  // Parses PES and PES Optional header while accumulating payload data in
-  // |payload_|.
+  // Parses PES and PES Optional header while accumulating the remaining
+  // fragments of a frame whose payload is |payload_length| bytes. The payload
+  // already consumed from the packet carrying the initial BCMV header must
+  // already be stored in |payload_|.
   // Returns true once all payload fragments have been stored in |payload_|.
   // Returns false if unable to accumulate full payload.
-  bool AccumulateFragmentedPayload(std::size_t pes_packet_length,
-                                   std::size_t payload_length);
+  bool AccumulateFragmentedPayload(std::size_t payload_length);
 
   // The byte sequence 0x0 0x0 0x1 is a start code in PES. When PES muxers
   // encounter 0x0 0x0 0x1 or 0x0 0x0 0x3, an additional 0x3 is inserted into
@@ -165,11 +162,25 @@ class VpxPesParser {
       const std::uint8_t* raw_data, std::size_t bytes_required,
       PacketData* processed_data, std::size_t* bytes_consumed) const;
 
+  // Removes start code emulation prevention bytes while copying the
+  // |raw_byte_count| bytes (as stored on disk, including any inserted 0x03
+  // bytes) starting at |raw_data| to |processed_data|. Unlike the variant
+  // above, the number of input bytes is specified rather than the number of
+  // output bytes. Reports bytes consumed via |bytes_consumed|.
+  bool RemoveStartCodeEmulationPreventionBytesInRange(
+      const std::uint8_t* raw_data, std::size_t raw_byte_count,
+      PacketData* processed_data, std::size_t* bytes_consumed) const;
+
   std::size_t pes_file_size_ = 0;
   PacketData payload_;
   PesFileData pes_file_data_;
   std::size_t read_pos_ = 0;
   ParseState parse_state_ = kFindStartCode;
+
+  // Number of bytes (including any start code emulation prevention bytes)
+  // consumed by the most recent PES optional header and BCMV header parses.
+  std::size_t last_opt_header_consumed_ = 0;
+  std::size_t last_bcmv_consumed_ = 0;
 };
 
 }  // namespace libwebm

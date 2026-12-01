@@ -168,6 +168,23 @@ bool BCMVHeader::Write(PacketDataBuffer* buffer) const {
   return CopyAndEscapeStartCodes(bcmv_buffer, kRemainingBytes, buffer);
 }
 
+std::size_t BCMVHeader::escaped_size() const {
+  // The 'B' 'C' 'M' 'V' identifier contains no zero bytes, so escaping can
+  // only occur within the 6 bytes that follow it.
+  const int kRemainingBytes = 6;
+  const uint32_t bcmv_total_length = length + static_cast<uint32_t>(size());
+  const uint8_t bcmv_buffer[kRemainingBytes] = {
+      static_cast<std::uint8_t>((bcmv_total_length >> 24) & 0xff),
+      static_cast<std::uint8_t>((bcmv_total_length >> 16) & 0xff),
+      static_cast<std::uint8_t>((bcmv_total_length >> 8) & 0xff),
+      static_cast<std::uint8_t>(bcmv_total_length & 0xff),
+      0,
+      0 /* 2 bytes 0 padding */};
+  const std::size_t kBcmvIdentifierSize = 4;
+  return kBcmvIdentifierSize +
+         EscapedStartCodeSize(bcmv_buffer, kRemainingBytes);
+}
+
 //
 // PesHeader methods.
 //
@@ -185,11 +202,21 @@ bool PesHeader::Write(bool write_pts, PacketDataBuffer* buffer) const {
   for (int i = 0; i < kStartCodeLength; ++i)
     buffer->push_back(start_code[i]);
 
-  // The length field here reports number of bytes following the field. The
-  // length of the optional header must be added to the payload length set by
-  // the user.
+  // Build the (start code escaped) optional header first so that the length
+  // field can report the exact number of bytes following it. The optional
+  // header may contain bytes inserted by start code escaping, so its size on
+  // disk can differ from PesOptionalHeader::size_in_bytes().
+  PacketDataBuffer escaped_optional_header;
+  if (optional_header.Write(write_pts, &escaped_optional_header) != true) {
+    std::fprintf(stderr, "Webm2Pes: PES optional header write failed.");
+    return false;
+  }
+
+  // The length field reports the number of bytes following it: the escaped
+  // optional header plus |packet_length|, which the caller sets to the escaped
+  // size of the BCMV header (when present) and payload bytes.
   const std::size_t header_length =
-      packet_length + optional_header.size_in_bytes();
+      packet_length + escaped_optional_header.size();
   if (header_length > UINT16_MAX)
     return false;
 
@@ -199,11 +226,8 @@ bool PesHeader::Write(bool write_pts, PacketDataBuffer* buffer) const {
   byte = header_length & 0xff;
   buffer->push_back(byte);
 
-  // Write the (not really) optional header.
-  if (optional_header.Write(write_pts, buffer) != true) {
-    std::fprintf(stderr, "Webm2Pes: PES optional header write failed.");
-    return false;
-  }
+  buffer->insert(buffer->end(), escaped_optional_header.begin(),
+                 escaped_optional_header.end());
   return true;
 }
 
@@ -462,66 +486,94 @@ bool Webm2Pes::WritePesPacket(const VideoFrame& frame,
   packet_data->clear();
 
   for (const Range& packet_payload_range : frame_ranges) {
-    std::size_t extra_bytes = 0;
-    if (packet_payload_range.length > kMaxPayloadSize) {
-      extra_bytes = packet_payload_range.length - kMaxPayloadSize;
-    }
-    if (packet_payload_range.length + packet_payload_range.offset >
-        frame.buffer().length) {
+    if (packet_payload_range.length < 1 ||
+        packet_payload_range.length + packet_payload_range.offset >
+            frame.buffer().length) {
       std::fprintf(stderr, "Webm2Pes: Invalid frame length.\n");
       return false;
     }
 
-    // First packet of new frame. Always include PTS and BCMV header.
-    header.packet_length =
-        packet_payload_range.length - extra_bytes + BCMVHeader::size();
-    if (header.Write(true, packet_data) != true) {
-      std::fprintf(stderr, "Webm2Pes: packet header write failed.\n");
-      return false;
-    }
-
-    BCMVHeader bcmv_header(static_cast<uint32_t>(packet_payload_range.length));
-    if (bcmv_header.Write(packet_data) != true) {
-      std::fprintf(stderr, "Webm2Pes: BCMV write failed.\n");
-      return false;
-    }
-
-    // Insert the payload at the end of |packet_data|.
-    const std::uint8_t* const payload_start =
+    const std::uint8_t* payload_start =
         frame.buffer().data.get() + packet_payload_range.offset;
+    std::size_t payload_remaining = packet_payload_range.length;
 
-    const std::size_t bytes_to_copy = packet_payload_range.length - extra_bytes;
-    if (CopyAndEscapeStartCodes(payload_start, bytes_to_copy, packet_data) ==
-        false) {
-      fprintf(stderr, "Webm2Pes: Payload write failed.\n");
-      return false;
-    }
+    // Split the payload into chunks of at most |kMaxPayloadSize| raw bytes.
+    // The length written to each PES packet length field is the number of
+    // bytes occupied by the chunk _after_ start code emulation prevention
+    // (i.e. including any inserted 0x03 bytes), so that the parser can locate
+    // and size each fragment without treating inserted bytes as payload.
+    bool first_packet = true;
+    while (payload_remaining > 0) {
+      const std::size_t chunk_length =
+          std::min(kMaxPayloadSize, payload_remaining);
+      const std::size_t escaped_length =
+          EscapedStartCodeSize(payload_start, chunk_length);
 
-    std::size_t bytes_copied = bytes_to_copy;
-    while (extra_bytes) {
-      // Write PES packets for the remaining data, but omit the PTS and BCMV
-      // header.
-      const std::size_t extra_bytes_to_copy =
-          std::min(kMaxPayloadSize, extra_bytes);
-      extra_bytes -= extra_bytes_to_copy;
-      header.packet_length = extra_bytes_to_copy;
-      if (header.Write(false, packet_data) != true) {
-        fprintf(stderr, "Webm2pes: fragment write failed.\n");
+      if (first_packet) {
+        // First packet of new frame. Always include PTS and BCMV header.
+        // The BCMV header length field describes the entire frame payload
+        // (excluding the emulation prevention bytes added below).
+        BCMVHeader bcmv_header(
+            static_cast<uint32_t>(packet_payload_range.length));
+
+        // |packet_length| reports the escaped size of everything following the
+        // PES optional header: the escaped BCMV header plus the escaped
+        // payload bytes. Start code emulation prevention bytes are excluded
+        // from the frame payload described by the BCMV header, but are counted
+        // here so that the packet length field matches the number of bytes
+        // that follow it on disk.
+        header.packet_length = escaped_length + bcmv_header.escaped_size();
+        if (header.Write(true, packet_data) != true) {
+          std::fprintf(stderr, "Webm2Pes: packet header write failed.\n");
+          return false;
+        }
+
+        if (bcmv_header.Write(packet_data) != true) {
+          std::fprintf(stderr, "Webm2Pes: BCMV write failed.\n");
+          return false;
+        }
+        first_packet = false;
+      } else {
+        // Write PES packets for the remaining data, but omit the PTS and BCMV
+        // header.
+        header.packet_length = escaped_length;
+        if (header.Write(false, packet_data) != true) {
+          std::fprintf(stderr, "Webm2pes: fragment write failed.\n");
+          return false;
+        }
+      }
+
+      if (CopyAndEscapeStartCodes(payload_start, chunk_length, packet_data) ==
+          false) {
+        std::fprintf(stderr, "Webm2Pes: Payload write failed.\n");
         return false;
       }
 
-      const std::uint8_t* fragment_start = payload_start + bytes_copied;
-      if (CopyAndEscapeStartCodes(fragment_start, extra_bytes_to_copy,
-                                  packet_data) == false) {
-        fprintf(stderr, "Webm2Pes: Payload write failed.\n");
-        return false;
-      }
-
-      bytes_copied += extra_bytes_to_copy;
+      payload_start += chunk_length;
+      payload_remaining -= chunk_length;
     }
   }
 
   return true;
+}
+
+std::size_t EscapedStartCodeSize(const std::uint8_t* raw_input,
+                                 std::size_t raw_input_length) {
+  if (raw_input == nullptr)
+    return 0;
+
+  std::size_t escaped_size = raw_input_length;
+  // CopyAndEscapeStartCodes inserts a 0x03 byte before every 0x01 or 0x03
+  // byte that follows at least two 0x00 bytes. Count those insertions using
+  // the raw input, where they are unambiguous: an inserted byte index is
+  // always preceded by the two 0x00 bytes that caused the insertion.
+  for (std::size_t i = 2; i < raw_input_length; ++i) {
+    if ((raw_input[i] == 0x1 || raw_input[i] == 0x3) && raw_input[i - 1] == 0 &&
+        raw_input[i - 2] == 0) {
+      ++escaped_size;
+    }
+  }
+  return escaped_size;
 }
 
 bool CopyAndEscapeStartCodes(const std::uint8_t* raw_input,
