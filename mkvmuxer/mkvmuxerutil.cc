@@ -66,12 +66,20 @@ uint64 WriteBlock(IMkvWriter* writer, const Frame* const frame, int64 timecode,
                         static_cast<int64>(frame->discard_padding()));
   }
 
-  const uint64 reference_block_timestamp =
-      frame->reference_block_timestamp() / timecode_scale;
+  // ReferenceBlock is a signed offset, expressed in timecode units, from the
+  // timestamp of the block containing it to the timestamp of the block it
+  // references (see the Matroska spec). Both timestamps are supplied in
+  // nanoseconds, so scale each of them the same way as the block timecode
+  // before taking the difference. This keeps the reference direction correct
+  // for blocks referencing earlier frames, including those written across
+  // cluster boundaries or during finalization.
+  const int64 reference_block_offset =
+      frame->reference_block_timestamp() / timecode_scale -
+      frame->timestamp() / timecode_scale;
   uint64 reference_block_elem_size = 0;
   if (!frame->is_key()) {
     reference_block_elem_size =
-        EbmlElementSize(libwebm::kMkvReferenceBlock, reference_block_timestamp);
+        EbmlElementSize(libwebm::kMkvReferenceBlock, reference_block_offset);
   }
 
   const uint64 duration = frame->duration() / timecode_scale;
@@ -137,7 +145,7 @@ uint64 WriteBlock(IMkvWriter* writer, const Frame* const frame, int64 timecode,
   }
 
   if (!frame->is_key() && !WriteEbmlElement(writer, libwebm::kMkvReferenceBlock,
-                                            reference_block_timestamp)) {
+                                            reference_block_offset)) {
     return false;
   }
 

@@ -960,6 +960,83 @@ TEST_F(MuxerTest, AccurateClusterDurationTwoTracks) {
       GetTestFilePath("accurate_cluster_duration_two_tracks.webm"), filename_));
 }
 
+// ReferenceBlock must describe the reference as a signed offset (in timecode
+// units) from the block's own timestamp to the referenced block's timestamp.
+// A frame is written as a BlockGroup, and thus carries a ReferenceBlock, when
+// it has a duration, additional data, or discard padding. Verify that the
+// signed values round-trip through mkvparser both within a cluster and for a
+// block written during finalization whose reference lives in an earlier
+// cluster.
+TEST_F(MuxerTest, ReferenceBlockSignedOffset) {
+  EXPECT_TRUE(SegmentInit(false, false, false));
+  AddVideoTrack();
+
+  Frame frame;
+  frame.Init(dummy_data_, kFrameLength);
+  frame.set_track_number(kVideoTrackNumber);
+
+  // Keyframe at 0 establishes the reference for the following inter frame.
+  frame.set_timestamp(0);
+  frame.set_is_key(true);
+  EXPECT_TRUE(segment_.AddGenericFrame(&frame));
+
+  // Inter frame within the same cluster. Its duration forces a BlockGroup;
+  // it references the keyframe 10 timecode units (10ms) earlier.
+  frame.set_timestamp(10000000);
+  frame.set_duration(10000000);
+  frame.set_is_key(false);
+  EXPECT_TRUE(segment_.AddGenericFrame(&frame));
+
+  // Start a new cluster with a keyframe, then add an inter frame whose
+  // reference is the previous cluster's keyframe. This exercises the path taken
+  // when the reference lives in an earlier cluster.
+  segment_.ForceNewClusterOnNextFrame();
+  frame.set_timestamp(20000000);
+  frame.set_is_key(true);
+  EXPECT_TRUE(segment_.AddGenericFrame(&frame));
+  segment_.ForceNewClusterOnNextFrame();
+  frame.set_timestamp(30000000);
+  frame.set_duration(10000000);
+  frame.set_is_key(false);
+  EXPECT_TRUE(segment_.AddGenericFrame(&frame));
+
+  ASSERT_TRUE(segment_.Finalize());
+  CloseWriter();
+
+  MkvParser parser;
+  ASSERT_TRUE(ParseMkvFileReleaseParser(filename_, &parser));
+
+  const mkvparser::Cluster* cluster = parser.segment->GetFirst();
+  ASSERT_TRUE(cluster != nullptr);
+
+  int inter_frames_seen = 0;
+  while (cluster != nullptr && !cluster->EOS()) {
+    const mkvparser::BlockEntry* entry = nullptr;
+    long status = cluster->GetFirst(entry);
+    while (status == 0 && entry != nullptr && !entry->EOS()) {
+      const mkvparser::Block* const block = entry->GetBlock();
+      ASSERT_TRUE(block != nullptr);
+      if (!block->IsKey()) {
+        ASSERT_EQ(mkvparser::BlockEntry::kBlockGroup, entry->GetKind());
+        const mkvparser::BlockGroup* const group =
+            static_cast<const mkvparser::BlockGroup*>(entry);
+        // Both inter frames reference the immediately preceding frame of the
+        // same track, 10 timecode units earlier. mkvparser reports a backward
+        // reference via GetPrevTimeCode() and reserves GetNextTimeCode() for
+        // forward references.
+        EXPECT_EQ(-10, group->GetPrevTimeCode());
+        EXPECT_EQ(0, group->GetNextTimeCode());
+        ++inter_frames_seen;
+      }
+      status = cluster->GetNext(entry, entry);
+    }
+    cluster = parser.segment->GetNext(cluster);
+  }
+
+  // One inter frame in the first cluster and one in the third cluster.
+  EXPECT_EQ(2, inter_frames_seen);
+}
+
 TEST_F(MuxerTest, AccurateClusterDurationWithoutFinalizingCluster) {
   EXPECT_TRUE(SegmentInit(false, true, false));
   AddVideoTrack();

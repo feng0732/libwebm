@@ -126,6 +126,11 @@ class Frame {
     discard_padding_ = discard_padding;
   }
   int64_t discard_padding() const { return discard_padding_; }
+  // Sets the absolute timestamp, in nanoseconds, of the block this frame
+  // references. The muxer converts this and the frame's own timestamp to
+  // timecode units and writes the signed difference as ReferenceBlock, so
+  // callers continue to supply absolute timestamps on the same time scale used
+  // for Frame::set_timestamp().
   void set_reference_block_timestamp(int64_t reference_block_timestamp);
   int64_t reference_block_timestamp() const {
     return reference_block_timestamp_;
